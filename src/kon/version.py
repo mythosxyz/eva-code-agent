@@ -23,7 +23,7 @@ PACKAGE_NAME = _get_package_name()
 # installations reported "0.4.6" while running 0.4.7 (the exact staleness
 # the update check exists to catch).
 # importlib.metadata distribution search as the net.
-_CANDIDATE_NAMES = (PACKAGE_NAME, "kon-coding-agent", "eva-coding-agent")
+_CANDIDATE_NAMES = (PACKAGE_NAME, "kon-coding-agent", "eva-code-agent", "eva-coding-agent")
 
 
 def _resolve_version() -> str:
@@ -42,7 +42,7 @@ def _resolve_version() -> str:
 
         for dists in packages_distributions().values():
             for dist in dists:
-                if dist.lower().startswith(("eva-coding", "kon-coding")):
+                if dist.lower().startswith(("eva-code", "eva-coding", "kon-coding")):
                     return version(dist)
     except Exception:
         pass

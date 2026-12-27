@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## 0.5.7 - 2026-12-28
+
+### Fixed
+
+- Version resolution under the second dist name: a clean
+  `uv tool install eva-code-agent` reported `0.0.0+unknown` — the
+  candidate list and the `packages_distributions` sweep predated the
+  fork's own PyPI name (0.5.6). `kon-coding-agent`, `eva-code-agent`,
+  and the historical `eva-coding-agent` all resolve now.
+
 ## 0.5.6 - 2026-12-28
 
 Distribution and docs release:
