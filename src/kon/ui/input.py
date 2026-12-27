@@ -438,6 +438,11 @@ class InputBox(Vertical):
             return None
 
     def _attach_image(self, path: Path, *, temporary: bool = False) -> str:
+        from .. import config as kon_config
+
+        if not kon_config.vision.images:
+            # Fleet vision ban: pasted images never become base64 payloads.
+            return f"[image not attached: vision disabled by config ({path.name})]"
         data, mime_type, _ = read_and_process_image(str(path))
         self._image_counter += 1
         image_id = self._image_counter

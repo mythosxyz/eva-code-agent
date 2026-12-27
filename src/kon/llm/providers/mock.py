@@ -14,6 +14,8 @@ Scenarios (set via scenario parameter):
 - "stream_error": emit StreamError during streaming
 - "unknown_tool": call unknown tool
 - "long_text": multiple text chunks
+- "text_stall": two text tokens, then silence forever (mid-response stall)
+- "text_stall_then_recover": stall on the first attempt, clean text afterwards
 - "tool_hang": emits a tool call and then never sends StreamDone
 - "tool_hang_invalid_json": emits an incomplete tool-call JSON payload and hangs
 - "tool_hang_with_initial_args": tool call with initial args, then an incomplete delta, then hangs
@@ -38,6 +40,14 @@ from ...core.types import (
     Usage,
 )
 from ..base import BaseProvider, LLMStream, ProviderConfig
+
+
+async def _text_stall_part_iter():
+    # Delivers two tokens, then goes silent forever — the mid-response stall
+    # the stream watchdog guards against (connection alive, no SSE events).
+    yield TextPart(text="To")
+    yield TextPart(text="ken")
+    await asyncio.sleep(3600)
 
 
 class MockProvider(BaseProvider):
@@ -133,6 +143,19 @@ class MockProvider(BaseProvider):
                     yield StreamDone(stop_reason=StopReason.STOP)
 
                 return long_iter()
+
+            case "text_stall":
+                return _text_stall_part_iter()
+
+            case "text_stall_then_recover":
+                if self._attempt_count == 1:
+                    return _text_stall_part_iter()
+
+                async def recovered_iter():
+                    yield TextPart(text="Recovered full response.")
+                    yield StreamDone(stop_reason=StopReason.STOP)
+
+                return recovered_iter()
 
             case "tool_hang":
 

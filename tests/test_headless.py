@@ -5,7 +5,13 @@ import pytest
 
 from kon import get_config
 from kon.core.types import AssistantMessage, StopReason, TextContent
-from kon.events import AgentEndEvent, ErrorEvent, ToolApprovalEvent, TurnEndEvent
+from kon.events import (
+    AgentEndEvent,
+    ErrorEvent,
+    LoopDetectedEvent,
+    ToolApprovalEvent,
+    TurnEndEvent,
+)
 from kon.headless import _exit_code, render_run, resolve_prompt, run_headless
 from kon.llm.providers.mock import MockProvider
 from kon.loop import Agent
@@ -72,6 +78,23 @@ async def test_render_run_error_goes_to_stderr_only():
     stop = await render_run(events, out=out, err=err)
     assert stop == StopReason.ERROR
     assert "error: boom" in err.getvalue()
+    assert out.getvalue() == ""
+
+
+@pytest.mark.asyncio
+async def test_render_run_loop_detected_message_on_stderr():
+    out, err = StringIO(), StringIO()
+    events = _emit(
+        [
+            LoopDetectedEvent(tool_name="bash", repetitions=6, stopped=True),
+            AgentEndEvent(stop_reason=StopReason.LOOP),
+        ]
+    )
+    stop = await render_run(events, out=out, err=err)
+    assert stop == StopReason.LOOP
+    assert _exit_code(stop) == 4
+    assert "loop detected" in err.getvalue()
+    assert "bash" in err.getvalue()
     assert out.getvalue() == ""
 
 

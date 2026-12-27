@@ -18,7 +18,9 @@ def build_parser() -> argparse.ArgumentParser:
         const="-",
         default=None,
         help="Run a single prompt non-interactively, then exit "
-        "(omit the value or pipe stdin to read the prompt from stdin)",
+        "(omit the value or pipe stdin to read the prompt from stdin). "
+        "Combine with -c/-r to append the turn to that session instead of "
+        "starting an ephemeral one (the isolated-self pattern)",
     )
     parser.add_argument("--api-key", "-k", help="API key")
     parser.add_argument("--base-url", "-u", help="Base URL for API")
@@ -68,11 +70,15 @@ def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
 
-    if args.prompt is not None and (args.continue_recent or args.resume_session):
-        parser.error("-c/--continue and -r/--resume are not supported with -p/--prompt")
+    if args.prompt is not None and args.continue_recent and args.resume_session:
+        parser.error("-c/--continue and -r/--resume are mutually exclusive")
 
     if args.insecure_skip_verify:
         config.llm.tls.insecure_skip_verify = True
+
+    # CLI flag wins; fall back to config-file default if neither set.
+    if not args.api_key and config.llm.default_api_key:
+        args.api_key = config.llm.default_api_key
 
     if args.prompt is None:
         from .context.skills import resolve_auto_register, set_auto_register
@@ -98,6 +104,8 @@ def main() -> None:
                     openai_compat_auth_mode=args.openai_compat_auth,
                     anthropic_compat_auth_mode=args.anthropic_compat_auth,
                     extra_tools=extra_tools,
+                    resume_session=args.resume_session,
+                    continue_recent=args.continue_recent,
                 )
             )
         )

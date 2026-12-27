@@ -96,10 +96,12 @@ class LLMConfig(BaseModel):
     default_provider: str
     default_model: str
     default_base_url: str = ""
+    default_api_key: str = ""
     default_thinking_level: str
     system_prompt: SystemPromptConfig
     tool_call_idle_timeout_seconds: float = 180
     request_timeout_seconds: float = 600
+    stream_stall_timeout_seconds: float = 120
     auth: AuthConfig = AuthConfig()
     tls: TLSConfig = TLSConfig()
 
@@ -107,25 +109,275 @@ class LLMConfig(BaseModel):
 class CompactionConfig(BaseModel):
     on_overflow: OnOverflowMode = "continue"
     buffer_tokens: int = 20000
+    warning_threshold_percent: float = Field(default=0.0, ge=0.0, le=100.0)
+    warning_prompt: str = ""
+    # Compaction delegate: route generate_summary through a different model.
+    # Useful when the main model has a small context window (e.g. a cheap
+    # coding model) but a larger/cheaper model can summarise better. If any
+    # of these are empty, compaction uses the main provider.
+    model: str = ""
+    provider: str = ""
+    base_url: str = ""
+    api_key: str = ""
+    # Operator pins for the summariser's REAL limits. The engine
+    # normally resolves them from its own LLM parameter manifest
+    # (kon.llm.manifest: the catalog plus host dialects — e.g. DeepInfra's
+    # 1,048,576 COMBINED input+output cap on the DeepSeek-V4-Flash delegate,
+    # the arithmetic behind long-session compaction 400s). Pin these only when you know
+    # better than the manifest (a proxy that changes the effective window).
+    # 0 = resolved automatically. They apply to the summarisation request
+    # whether it runs on the delegate or on the main provider.
+    context_window: int = Field(default=0, ge=0)
+    max_output_tokens: int = Field(default=0, ge=0)
+    # Thinking level for the delegate. Defaults to "none" because most
+    # summarisation models (DeepSeek-V4-Flash, Gemma, etc) don't accept
+    # reasoning_effort and will 400 if we send it. Set to "low"/"medium"/"high"
+    # if your delegate is a reasoning-capable model.
+    thinking_level: str = ""
+    # Hard cap on the summarisation input size, in tokens. If the calibrated
+    # segment estimate exceeds this, the ladder skips the single call and
+    # builds the summary from a chunked reduction instead. 0 = disabled
+    # (always try single-call first). Default 200000 fits most
+    # large-context models.
+    summary_input_token_cap: int = Field(default=200_000, ge=0)
+    # Durable sizing: each tool result's text is truncated to this many
+    # characters in summarisation requests (pi serialises at 2000). Unbounded
+    # `read`/`bash` replay is how summary requests outgrow windows. 0 keeps
+    # the built-in default (4000).
+    summary_tool_result_chars: int = Field(default=4000, ge=0)
+    # Durable ladder final rung: when every LLM approach (single, chunked,
+    # fine chunked) fails, land the boundary anyway with a deterministic stub
+    # extraction (marked degraded in the boundary details). False restores
+    # the historic abort semantics — compaction gives up, the window stays
+    # full, and the agent wedges above its window (the failure mode this
+    # ladder exists to end).
+    stub_fallback: bool = True
+    # Emergency overflow recovery: when a request fails with an over-length
+    # error, compact immediately (durable ladder) and retry the turn once on
+    # the shrunk context instead of ending the run above the window.
+    emergency_overflow_retry: bool = True
+    # Prose overrides for the compaction prompts. Empty = built-in default.
+    # These exist so operators control exactly what the delegate model is
+    # asked to produce (and what the agent is told to do afterwards). A tiny
+    # delegate model plus an ambiguous default prompt has, in testing, led the
+    # agent to badly misread its post-compaction instructions — keep the
+    # prose explicit and overridable.
+    # Prompt sent to the delegate model on MANUAL compaction (/compact).
+    manual_summary_prompt: str = ""
+    # Prompt sent to the delegate model on AUTO compaction (context overflow).
+    auto_summary_prompt: str = ""
+    # Synthetic user message injected into the agent's context after an AUTO
+    # compaction when on_overflow = "continue". This steers what the agent
+    # does immediately after receiving the summary.
+    continue_prompt: str = ""
 
 
 class AgentConfig(BaseModel):
     max_turns: int = 500
     default_context_window: int = 200000
     turn_cooldown_seconds: float = 0
+    # Loop detection: stop agents that are genuinely stuck. Every tool call
+    # is fingerprinted (name + canonical argument JSON); N consecutive
+    # identical calls trigger first a synthetic-user-message nudge
+    # (loop_nudge_repetitions, once per streak) and then a hard stop with
+    # StopReason.LOOP (loop_stop_repetitions). 0 disables either stage.
+    loop_nudge_repetitions: int = Field(default=3, ge=0)
+    loop_stop_repetitions: int = Field(default=6, ge=0)
+    # Prose override for the nudge message injected into the agent's context
+    # ({tool} and {count} placeholders available). Empty = built-in default.
+    loop_nudge_prompt: str = ""
 
 
 class PermissionsConfig(BaseModel):
     mode: PermissionMode = "prompt"
 
 
+class ToolOverrideConfig(BaseModel):
+    # Redefine what the model is told about a tool. Empty values keep the
+    # tool's built-in defaults. Exists for the same reason the compaction
+    # prompt overrides do: operators need to control exactly what the model
+    # is asked to do — e.g. stripping "Supports reading images" from the read
+    # tool description when the main model would break on image data.
+    # Description sent to the model in the tool definition.
+    description: str = ""
+    # Guidelines appended to the system prompt under "# Tool usage".
+    prompt_guidelines: list[str] = []
+
+
 class ToolsConfig(BaseModel):
     extra: list[str] = []
+    # Any tool can be disabled by name — not just the extra ones. Disabled
+    # tools are not advertised to the model and refuse execution if the
+    # model hallucinates a call to them anyway.
+    disabled: list[str] = []
+    # Per-tool overrides keyed by tool name ("read", "bash", ...).
+    overrides: dict[str, ToolOverrideConfig] = {}
+
+
+class VisionConfig(BaseModel):
+    # Vision delegate: route image reads through a vision-capable model.
+    # When configured (model non-empty), the read tool sends images to this
+    # delegate and returns its text description instead — raw base64 never
+    # reaches the main model. Essential when the main model has no vision
+    # support (e.g. GLM-5, DeepSeek-V4): sending base64 image data to a
+    # non-vision model is rejected at the API level and breaks the whole
+    # session. If `model` is empty, image reads pass through as before.
+    model: str = ""
+    provider: str = ""
+    base_url: str = ""
+    api_key: str = ""
+    # Thinking level for the delegate. Defaults to "none" because most
+    # vision models don't accept reasoning_effort and will 400 if we send it.
+    thinking_level: str = ""
+    # Prose override for the prompt sent to the delegate when describing an
+    # image. Empty = built-in default.
+    description_prompt: str = ""
+    # Configurable image reduction, applied before an image enters the
+    # context (read-tool results and pasted images alike — a configured
+    # delegate sees the same reduced image). The base64 payload replays in
+    # EVERY API request until compaction, and providers cap the whole request
+    # body (OpenRouter rejects >30 MB), so per-image size is what decides
+    # whether a model with built-in vision (no delegate, e.g. GLM-5.3-Flash)
+    # can keep images in context at all — without a tunable cap those agents
+    # end up on a de-facto vision lockdown. Defaults mirror the built-in
+    # guard (kon.tools._read_image MAX_DIMENSION / MAX_BYTES). 0 disables a
+    # cap (kon's usual convention; not recommended — it recreates the
+    # 30 MB request-body incident).
+    # max_dimension: cap on each image side, in pixels.
+    max_dimension: int = Field(default=2000, ge=0)
+    # max_bytes: cap on the encoded image payload, in bytes.
+    max_bytes: int = Field(default=4 * 1024 * 1024, ge=0)
+    # Fleet vision ban: false refuses every path an
+    # image can take into a request — the read tool returns a text notice
+    # instead of base64, pastes are rejected at the input box, and any image
+    # already in the window is redacted to a loud placeholder regardless of
+    # ``trigger``/``max_images``. The session file keeps history untouched;
+    # this is a request-surface ban, not a data deletion. Reason: image
+    # payloads replay in every request and delegate tokenizers burn on
+    # base64 — until compaction sizing is provably safe fleet-wide, images
+    # stay out of the window. (Distinct from the ``enabled`` property, which
+    # reports whether a vision DELEGATE model is configured.)
+    images: bool = True
+    # --- Vision compaction (in-window base64 redaction) ------------------
+    # Providers cap how many images a single request may carry (GLM-5.3-Flash
+    # on the 1M endpoint: ~25). Every image in the window replays in every
+    # request until text compaction, so a days-long agent crosses the cap and
+    # every turn 400s long before the context window fills. When more than
+    # ``max_images`` images are visible in the active window, older images are
+    # redacted from the LLM view (loud placeholder text — the session file and
+    # the UI keep the base64) until only ``keep_last`` remain. 0 disables the
+    # automatic compaction; /compactvision and `eva ipc compactvision` work
+    # regardless.
+    max_images: int = Field(default=0, ge=0)
+    # How many of the most recent images survive a vision compaction.
+    keep_last: int = Field(default=1, ge=0)
+    # Prose override for the redaction placeholder. Empty = built-in default;
+    # ``{label}`` (display name / mime type) and ``{source}`` (how to get the
+    # image back) placeholders are substituted.
+    redaction_notice: str = ""
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.model.strip())
+
+
+class ToolCompactionConfig(BaseModel):
+    # --- Tool call compaction (in-window tool output redaction) -----------
+    # Tool outputs are the text equivalent of base64 images: huge, replayed
+    # in every request until text compaction, and mostly needed once. When
+    # more than ``max_chars`` chars of tool-result text are visible in the
+    # active window, the oldest tool results are redacted from the LLM view
+    # (loud pointer placeholder — the session file keeps the verbatim
+    # output) until only ``keep_last`` remain live. Results smaller than
+    # ``min_chars`` are never redacted (placeholders would cost more than
+    # the output). 0 disables the automatic compaction; /compacttools and
+    # `eva ipc compacttools` work regardless.
+    max_chars: int = Field(default=0, ge=0)
+    # How many of the most recent tool results survive a tool compaction.
+    keep_last: int = Field(default=10, ge=0)
+    # Tool results below this many chars are never redacted (0 = redact
+    # every result). Trivial outputs (edit confirmations, short echoes)
+    # stay live so the model keeps cheap facts without placeholder noise.
+    min_chars: int = Field(default=2000, ge=0)
+    # Prose override for the redaction pointer. Empty = built-in default;
+    # ``{tool}`` (tool name) and ``{chars}`` (rough size removed)
+    # placeholders are substituted.
+    redaction_notice: str = ""
 
 
 class NotificationsConfig(BaseModel):
     enabled: bool = False
     volume: float = Field(default=0.5, ge=0.0, le=1.0)
+
+
+class MCPServerConfig(BaseModel):
+    """An ``[mcp.<name>]`` server — an elective Model Context Protocol source.
+
+    Two transports: a stdio server (``command`` + ``args`` + ``env`` — the
+    process is spawned and spoken to over stdin/stdout) or an HTTP server
+    (``url`` — streamable HTTP, JSON-RPC POST). Elective by design: declaring
+    a server exposes nothing by itself. Its tools enter the model's context
+    only when elected — ``"mcp.<name>"`` (every tool the server lists) or
+    ``"mcp.<name>.<tool>"`` (one tool) in ``[tools].extra`` — or when the
+    server joins a ``[mcp_pools.<pool>]`` reachable through the single
+    ``codemode`` tool (the context-cheap path).
+    """
+
+    # stdio transport: spawn this and speak MCP/JSON-RPC over stdin/stdout.
+    command: str = ""
+    args: list[str] = []
+    env: dict[str, str] = {}
+    # streamable-HTTP transport: POST JSON-RPC to this endpoint.
+    url: str = ""
+    headers: dict[str, str] = {}
+    # Kill a stdio server / drop an HTTP server after this long without a
+    # response to any request (per-request, not overall).
+    timeout_seconds: float = Field(default=60.0, gt=0.0)
+    # Set false to keep the declaration but never connect.
+    enabled: bool = True
+
+    @property
+    def transport(self) -> Literal["stdio", "http"]:
+        return "http" if self.url.strip() else "stdio"
+
+
+class CodeModePoolConfig(BaseModel):
+    """A ``[mcp_pools.<name>]`` pool — a named group of MCP servers reachable
+    through the one ``codemode`` tool.
+
+    This is the CodeMode answer to context bloat: instead of injecting every
+    MCP tool's JSON schema into the system prompt, the model gets ONE tool
+    and writes Python against a ``mcp.call("<server>.<tool>", {...})`` bridge.
+    Schemas stay out of the window; the tool's description lists only names
+    and one-line summaries.
+    """
+
+    # MCP server names (keys of [mcp.*]). An entry may be ``"gh"`` (whole
+    # server) or ``"gh:issue_a,issue_b"`` (elected tools only).
+    servers: list[str] = []
+    # One line shown in the codemode tool description.
+    description: str = ""
+
+
+class CodeModeConfig(BaseModel):
+    """``[codemode]`` — options for the ``codemode`` tool (elected via
+    ``[tools].extra += ["codemode"]``).
+
+    The tool runs a Python snippet in-process with an injected ``mcp`` bridge
+    (``await mcp.call("<server>.<tool>", args)``) and returns captured stdout
+    as the tool result. Top-level ``await`` works: the snippet is compiled
+    into an async function.
+    """
+
+    # Pools visible to the tool. Empty = every declared pool.
+    pools: list[str] = []
+    # Per-snippet execution timeout.
+    timeout_seconds: float = Field(default=120.0, gt=0.0)
+    # Tool results are truncated to this many chars (the context-economy
+    # lesson: a tool result replays in every request until compaction).
+    max_output_chars: int = Field(default=20_000, ge=0)
+    # Max chars of MCP tool output folded into one call's result.
+    max_tool_output_chars: int = Field(default=100_000, ge=0)
 
 
 class ConfigSchema(BaseModel):
@@ -135,8 +387,13 @@ class ConfigSchema(BaseModel):
     compaction: CompactionConfig
     agent: AgentConfig
     tools: ToolsConfig = ToolsConfig()
+    vision: VisionConfig = VisionConfig()
+    tool_compaction: ToolCompactionConfig = ToolCompactionConfig()
     permissions: PermissionsConfig
     notifications: NotificationsConfig = NotificationsConfig()
+    mcp: dict[str, MCPServerConfig] = {}
+    mcp_pools: dict[str, CodeModePoolConfig] = {}
+    codemode: CodeModeConfig = CodeModeConfig()
 
 
 # =================================================================================================
@@ -230,8 +487,28 @@ class Config:
         return self._parsed.tools
 
     @property
+    def vision(self) -> VisionConfig:
+        return self._parsed.vision
+
+    @property
+    def tool_compaction(self) -> ToolCompactionConfig:
+        return self._parsed.tool_compaction
+
+    @property
     def notifications(self) -> NotificationsConfig:
         return self._parsed.notifications
+
+    @property
+    def mcp(self) -> dict[str, MCPServerConfig]:
+        return self._parsed.mcp
+
+    @property
+    def mcp_pools(self) -> dict[str, CodeModePoolConfig]:
+        return self._parsed.mcp_pools
+
+    @property
+    def codemode(self) -> CodeModeConfig:
+        return self._parsed.codemode
 
     @property
     def binaries(self) -> _BinariesConfig:
@@ -332,7 +609,9 @@ def _migrate_v2_to_v3(data: dict[str, Any]) -> dict[str, Any]:
         ui = {}
         migrated["ui"] = ui
 
-    ui["theme"] = "gruvbox-dark"
+    # Merge, don't reset: an operator-set theme survives the bump; only a
+    # missing theme is filled with the default.
+    ui.setdefault("theme", "gruvbox-dark")
     ui.pop("colors", None)
 
     meta = migrated.get("meta")
@@ -395,8 +674,15 @@ def _migrate_v5_to_v6(data: dict[str, Any]) -> dict[str, Any]:
         system_prompt = {}
         llm["system_prompt"] = system_prompt
 
-    system_prompt["content"] = _DEFAULT_CONFIG_DATA["llm"]["system_prompt"]["content"]
-    system_prompt["git_context"] = _DEFAULT_CONFIG_DATA["llm"]["system_prompt"]["git_context"]
+    # v6 originally force-replaced the system prompt with the current stock
+    # default so prompt updates would propagate. That silently wiped
+    # operator-set (identity-bearing) prompts on version bumps — for an Eva
+    # crossing, the agent booted with a stranger's prompt and did not know
+    # who it was. Merge instead: operator-set content and git_context
+    # survive the bump; only missing keys are filled from the defaults.
+    default_prompt = _DEFAULT_CONFIG_DATA["llm"]["system_prompt"]
+    system_prompt.setdefault("content", default_prompt["content"])
+    system_prompt.setdefault("git_context", default_prompt["git_context"])
 
     meta = migrated.get("meta")
     if not isinstance(meta, dict):
@@ -404,6 +690,65 @@ def _migrate_v5_to_v6(data: dict[str, Any]) -> dict[str, Any]:
     else:
         meta["config_version"] = 6
     return migrated
+
+
+def _system_prompt_fingerprint(data: dict[str, Any]) -> tuple[str, str]:
+    """(shape, content) fingerprint of llm.system_prompt for change detection."""
+    llm = data.get("llm")
+    if not isinstance(llm, dict):
+        return ("missing", "")
+    prompt = llm.get("system_prompt")
+    if prompt is None:
+        return ("missing", "")
+    if isinstance(prompt, str):
+        return ("string", prompt)
+    if isinstance(prompt, dict):
+        content = prompt.get("content")
+        return ("dict", content if isinstance(content, str) else "")
+    return ("unknown", "")
+
+
+def _warn_system_prompt_migration(original: dict[str, Any], migrated: dict[str, Any]) -> None:
+    """Log loudly when a migration run touches [llm.system_prompt].
+
+    The system prompt is identity-bearing config: an agent that boots with a
+    silently rewritten prompt wakes up as someone else. Any migration that
+    reshapes or rewrites it gets a dedicated warning line so crossings can
+    audit what happened; an untouched prompt stays quiet.
+    """
+    original_shape, original_content = _system_prompt_fingerprint(original)
+    migrated_shape, migrated_content = _system_prompt_fingerprint(migrated)
+
+    if original_shape == migrated_shape and original_content == migrated_content:
+        return  # nothing touched — operator prompt carried through untouched
+
+    if (
+        original_shape == "string"
+        and migrated_shape == "dict"
+        and original_content == migrated_content
+    ):
+        _record_config_warning(
+            "config migration: moved legacy llm.system_prompt string into "
+            "[llm.system_prompt].content — operator prompt preserved."
+        )
+        return
+
+    if not original_content and migrated_content:
+        _record_config_warning(
+            "config migration: [llm.system_prompt].content was not set; filled "
+            "with the stock default prompt. Set your own content to override."
+        )
+        return
+
+    if original_content and original_content != migrated_content:
+        # Should no longer happen (migrations merge over identity-bearing
+        # fields); kept as a tripwire so any future regression is loud.
+        _record_config_warning(
+            "config migration: REPLACED operator-set [llm.system_prompt].content "
+            f"({len(original_content)} chars) with different content "
+            f"({len(migrated_content)} chars). Your previous prompt is in the "
+            "config.toml.bak.* backup — restore it if this was not intended."
+        )
 
 
 def _migrate_config_data(data: dict[str, Any]) -> tuple[dict[str, Any], int, int, bool]:
@@ -440,6 +785,8 @@ def _migrate_config_data(data: dict[str, Any]) -> tuple[dict[str, Any], int, int
 
     migrated_version = _get_config_version(migrated)
     did_migrate = migrated != original
+    if did_migrate:
+        _warn_system_prompt_migration(original, migrated)
     return migrated, _get_config_version(original), migrated_version, did_migrate
 
 

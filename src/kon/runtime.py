@@ -6,9 +6,9 @@ from pathlib import Path
 
 from . import config as kon_config
 from .context import Context
-from .core.compaction import generate_summary, summary_max_tokens
+from .core.compaction import build_summary
 from .core.handoff import generate_handoff_prompt
-from .core.types import AssistantMessage, TextContent, UserMessage
+from .core.types import AssistantMessage, Message, TextContent, UserMessage
 from .llm import (
     ApiType,
     BaseProvider,
@@ -21,7 +21,13 @@ from .llm import (
 )
 from .llm.base import AuthMode
 from .loop import Agent, build_system_prompt
-from .session import CustomMessageEntry, MessageEntry, Session
+from .session import (
+    CustomMessageEntry,
+    MessageEntry,
+    Session,
+    ToolCompactionResult,
+    VisionCompactionResult,
+)
 from .tools import BaseTool
 
 
@@ -89,6 +95,12 @@ class ConversationRuntime:
         self.session: Session | None = None
         self.agent: Agent | None = None
         self.context: Context | None = None
+        # Lazily-built compaction delegate (or None if not configured).
+        self._compaction_provider: BaseProvider | None = None
+        self._compaction_provider_built = False
+        # Lazily-built vision delegate (or None if not configured).
+        self._vision_provider: BaseProvider | None = None
+        self._vision_provider_built = False
 
     def resolve_system_prompt(
         self, session: Session | None = None, context: Context | None = None
@@ -157,6 +169,156 @@ class ConversationRuntime:
             or default_base_url_for_api(api_type, effective_provider),
         )
 
+    def get_compaction_provider(self) -> BaseProvider | None:
+        """Return the configured compaction delegate, or None to use the main provider.
+
+        Built lazily on first call. If [compaction].model is empty, returns None.
+        Build failures (auth/resolve errors) are swallowed and we fall back to
+        the main provider — better to compact on the wrong model than fail
+        compaction entirely.
+        """
+        if self._compaction_provider_built:
+            return self._compaction_provider
+        self._compaction_provider_built = True
+
+        from . import config as kon_config
+
+        cfg = kon_config.compaction
+        if not cfg.model.strip():
+            return None
+
+        try:
+            delegate_model = cfg.model.strip()
+            delegate_provider = cfg.provider.strip() or None
+            delegate_base_url = cfg.base_url.strip() or None
+            delegate_api_key = cfg.api_key.strip() or None
+
+            api_type, _effective_base_url = self._model_api_and_base_url(
+                delegate_model, delegate_provider
+            )
+            provider_config = ProviderConfig(
+                api_key=delegate_api_key or self._resolve_api_key(api_type),
+                base_url=delegate_base_url,
+                model=delegate_model,
+                max_tokens=get_max_tokens(delegate_model),
+                # Default to "none" for delegates — most summarisation models
+                # (DeepSeek-V4-Flash, Gemma, etc) don't accept reasoning_effort
+                # and would 400 on the request. Override via [compaction].thinking_level.
+                thinking_level=kon_config.compaction.thinking_level.strip() or "none",
+                provider=delegate_provider,
+                openai_compat_auth_mode=self.openai_compat_auth_mode,
+                anthropic_compat_auth_mode=self.anthropic_compat_auth_mode,
+            )
+            self._compaction_provider = create_provider(api_type, provider_config)
+        except Exception:
+            self._compaction_provider = None
+        return self._compaction_provider
+
+    def get_vision_provider(self) -> BaseProvider | None:
+        """Return the configured vision delegate, or None if not configured.
+
+        Built lazily on first call. If [vision].model is empty, returns None
+        and image reads pass through as base64 (for vision-capable main
+        models). Build failures (auth/resolve errors) are swallowed and we
+        return None — the read tool then refuses image reads for vision-less
+        main models rather than feeding them base64.
+        """
+        if self._vision_provider_built:
+            return self._vision_provider
+        self._vision_provider_built = True
+
+        from . import config as kon_config
+
+        cfg = kon_config.vision
+        if not cfg.model.strip():
+            return None
+
+        try:
+            delegate_model = cfg.model.strip()
+            delegate_provider = cfg.provider.strip() or None
+            delegate_base_url = cfg.base_url.strip() or None
+            delegate_api_key = cfg.api_key.strip() or None
+
+            api_type, _effective_base_url = self._model_api_and_base_url(
+                delegate_model, delegate_provider
+            )
+            provider_config = ProviderConfig(
+                api_key=delegate_api_key or self._resolve_api_key(api_type),
+                base_url=delegate_base_url,
+                model=delegate_model,
+                max_tokens=get_max_tokens(delegate_model),
+                # Default to "none" for delegates — most vision models don't
+                # accept reasoning_effort and would 400 on the request.
+                # Override via [vision].thinking_level.
+                thinking_level=kon_config.vision.thinking_level.strip() or "none",
+                provider=delegate_provider,
+                openai_compat_auth_mode=self.openai_compat_auth_mode,
+                anthropic_compat_auth_mode=self.anthropic_compat_auth_mode,
+            )
+            self._vision_provider = create_provider(api_type, provider_config)
+        except Exception:
+            self._vision_provider = None
+        return self._vision_provider
+
+    def _wire_read_tool_image_routing(self) -> None:
+        """Tell the read tool how to route image reads for the current model.
+
+        Wired on initialize/prepare_for_run and again on model switches: the
+        main model's vision support decides whether passthrough base64 is safe
+        when no vision delegate is configured.
+        """
+        from .tools.read import ReadTool
+
+        model_info = get_model(self.model, self.model_provider)
+        for tool in self.tools:
+            if isinstance(tool, ReadTool):
+                tool.set_image_routing(
+                    vision_delegate=self.get_vision_provider(),
+                    main_model_supports_images=(
+                        model_info.supports_images if model_info else None
+                    ),
+                )
+
+    def _resolve_api_key(self, api_type: ApiType) -> str | None:
+        """Resolve a sensible API key for the delegate based on its API type.
+
+        Priority (highest wins):
+        1. ``[compaction].api_key`` (handled by caller; if non-empty we don't get here)
+        2. ``[llm].default_api_key`` — covers the "one host, many models" pattern
+        3. CLI flag ``--api-key`` (``self.api_key``)
+        4. Common env vars
+        5. Placeholder if ``[llm.auth].openai_compat = "none"`` or "auto"
+
+        The auth_mode check is *last* — returning "placeholder" eagerly was a
+        bug when ``openai_compat = "none"`` was set for a different reason
+        (e.g. local-only main agent) but the delegate still needed a real key.
+        """
+        import os
+
+        from . import config as kon_config
+
+        if kon_config.llm.default_api_key.strip():
+            return kon_config.llm.default_api_key.strip()
+
+        if self.api_key:
+            return self.api_key
+
+        for env_var in (
+            "EVA_API_KEY",
+            "KON_API_KEY",
+            "OPENAI_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "ANTHROPIC_API_KEY",
+        ):
+            val = os.environ.get(env_var)
+            if val:
+                return val
+
+        auth_mode = self.openai_compat_auth_mode
+        if auth_mode in ("none", "auto"):
+            return "placeholder"
+        return None
+
     def _new_agent(
         self, provider: BaseProvider, session: Session, context: Context | None = None
     ) -> Agent:
@@ -168,6 +330,7 @@ class ConversationRuntime:
             cwd=self.cwd,
             context=context,
             system_prompt=self.resolve_system_prompt(session, context=context),
+            compaction_provider=self.get_compaction_provider(),
         )
 
     def initialize(
@@ -250,6 +413,7 @@ class ConversationRuntime:
         self.session = session
         self.agent = self._new_agent(provider, session, context) if provider and session else None
         self._sync_provider_session_id()
+        self._wire_read_tool_image_routing()
 
         return RuntimeInitResult(provider_error=provider_error)
 
@@ -343,6 +507,7 @@ class ConversationRuntime:
             self.session.set_model(model.provider, model.id, target_base_url)
         if self.agent and self.provider:
             self.agent.provider = self.provider
+        self._wire_read_tool_image_routing()
 
     def set_thinking_level(self, level: str) -> None:
         if self.provider is None:
@@ -421,6 +586,7 @@ class ConversationRuntime:
         elif self.agent is not None:
             self.agent.session = session
 
+        self._wire_read_tool_image_routing()
         return session
 
     def navigate_tree(self, entry_id: str) -> TreeNavigationResult:
@@ -463,6 +629,7 @@ class ConversationRuntime:
         self.agent.tools = self.tools
         self.agent.config.context_window = model_info.context_window if model_info else None
         self.agent.config.max_output_tokens = model_info.max_tokens if model_info else None
+        self._wire_read_tool_image_routing()
         return self.agent
 
     def reload_context(self) -> None:
@@ -493,15 +660,15 @@ class ConversationRuntime:
             raise RuntimeError("Agent not initialized")
 
         tokens_before = self.latest_assistant_usage_tokens()
-        summary = await generate_summary(
+        summary_provider = self.get_compaction_provider() or self.provider
+        from . import config as kon_config
+
+        summary = await self._build_summary(
             self.session.all_messages,
-            self.provider,
-            system_prompt=self.agent.system_prompt,
-            max_tokens=summary_max_tokens(
-                self.agent.config.context_window or kon_config.agent.default_context_window,
-                tokens_before,
-                self.provider.config.max_tokens,
-            ),
+            summary_provider,
+            self.agent.system_prompt,
+            tokens_before=tokens_before,
+            prompt=kon_config.compaction.manual_summary_prompt or None,
         )
         self.session.append_compaction(
             summary=summary,
@@ -509,6 +676,85 @@ class ConversationRuntime:
             tokens_before=tokens_before,
         )
         return CompactionResult(tokens_before=tokens_before)
+
+    def compact_vision_now(self, keep_last: int | None = None) -> VisionCompactionResult:
+        """Manual vision compaction (``/compactvision``).
+
+        Redacts every image from the LLM view except the trailing
+        ``keep_last`` (default: ``[vision].keep_last``). Unlike the automatic
+        path this ignores ``[vision].max_images`` — the operator asked for it,
+        so the limit is irrelevant. LLM-free and instantaneous.
+        """
+        if self.session is None:
+            raise RuntimeError("No active session")
+        from . import config as kon_config
+
+        keep = kon_config.vision.keep_last if keep_last is None else max(0, keep_last)
+        return self.session.compact_vision(
+            keep_last=keep, limit=kon_config.vision.max_images, reason="manual"
+        )
+
+    def compact_tools_now(self, keep_last: int | None = None) -> ToolCompactionResult:
+        """Manual tool call compaction (``/compacttools``).
+
+        Redacts every tool result from the LLM view except the trailing
+        ``keep_last`` (default: ``[tool_compaction].keep_last``). Unlike the
+        automatic path this ignores ``[tool_compaction].max_chars`` — the
+        operator asked for it, so the limit is irrelevant. LLM-free and
+        instantaneous.
+        """
+        if self.session is None:
+            raise RuntimeError("No active session")
+        from . import config as kon_config
+
+        keep = kon_config.tool_compaction.keep_last if keep_last is None else max(0, keep_last)
+        return self.session.compact_tools(
+            keep_last=keep,
+            min_chars=kon_config.tool_compaction.min_chars,
+            limit=kon_config.tool_compaction.max_chars,
+            reason="manual",
+        )
+
+    async def _build_summary(
+        self,
+        messages: list[Message],
+        provider: BaseProvider,
+        system_prompt: str | None,
+        tokens_before: int = 0,
+        prompt: str | None = None,
+    ) -> str:
+        """Build a compaction summary via the durable retry ladder.
+
+        Delegates to ``core.compaction.build_summary``: single call → chunked
+        reduction → fine chunked reduction → deterministic stub. Never
+        raises (short of cancellation), so manual ``/compact`` and IPC
+        compaction always land a boundary.
+        """
+        from . import config as kon_config
+
+        if self.agent is None:
+            raise RuntimeError("Agent not initialized")
+
+        # Sizing follows the SUMMARISER (delegate manifest), not the main
+        # model — same resolution as the auto path.
+        context_window, provider_max_tokens = self.agent.summariser_limits()
+        summariser_model, summariser_base_url = self.agent.summariser_identity()
+        outcome = await build_summary(
+            messages,
+            provider,
+            system_prompt=system_prompt,
+            cancel_event=None,
+            token_cap=kon_config.compaction.summary_input_token_cap,
+            max_tokens=None,
+            prompt=prompt,
+            tool_result_char_cap=kon_config.compaction.summary_tool_result_chars,
+            context_window=context_window,
+            provider_max_tokens=provider_max_tokens,
+            stub_fallback=kon_config.compaction.stub_fallback,
+            summariser_model=summariser_model,
+            summariser_base_url=summariser_base_url,
+        )
+        return outcome.text
 
     async def create_handoff(self, query: str) -> HandoffResult:
         if self.provider is None or self.session is None or self.agent is None:

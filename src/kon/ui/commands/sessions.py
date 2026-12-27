@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -340,6 +341,10 @@ class SessionCommands(CommandSupport):
             chat.add_info_message("Cannot compact while agent is running", error=True)
             return
 
+        if self._compacting:
+            chat.add_info_message("Compaction already in progress", error=True)
+            return
+
         if self._runtime.provider is None or self._runtime.session is None:
             chat.add_info_message("Agent not initialized", error=True)
             return
@@ -349,12 +354,14 @@ class SessionCommands(CommandSupport):
             return
 
         chat.show_spinner_status("Compacting...")
-        self.run_worker(self._do_compact(), exclusive=False)
+        self._compacting = True
+        self.run_worker(self._do_compact(), exclusive=True)
 
     async def _do_compact(self) -> None:
         chat = self.query_one("#chat-log", ChatLog)
 
         if self._runtime.provider is None or self._runtime.session is None:
+            self._compacting = False
             chat.add_info_message("Agent not initialized", error=True)
             return
 
@@ -362,8 +369,117 @@ class SessionCommands(CommandSupport):
             result = await self._runtime.compact_now()
             chat.add_compaction_message(result.tokens_before)
         except Exception as e:
-            chat.show_status("Compaction failed")
-            chat.add_info_message(f"Compaction failed: {e}", error=True)
+            # Surface compaction failures loudly: the session is at risk
+            # because the next agent turn will continue accumulating context
+            # past the model's actual window, eventually producing API 422s
+            # on the main agent too. Bell + sticky status so the user can't
+            # miss it; full error in the chat log.
+            with contextlib.suppress(Exception):
+                self.app.bell()
+            chat.show_status("⚠ Compaction failed — context may overflow")
+            chat.add_info_message(
+                f"⚠ Compaction failed: {e}. The session was NOT compacted; "
+                "either fix the config and retry /compact, or export the "
+                "session and start a new one.",
+                error=True,
+            )
+        finally:
+            self._compacting = False
+
+    def _handle_compactvision_command(self, args: str) -> None:
+        """Manual, LLM-free vision compaction: redact all but the last image(s)."""
+        chat = self.query_one("#chat-log", ChatLog)
+
+        if self._is_running:
+            chat.add_info_message("Cannot compact vision while agent is running", error=True)
+            return
+        if self._runtime.session is None:
+            chat.add_info_message("No active session", error=True)
+            return
+        if not self._runtime.session.all_messages:
+            chat.add_info_message("No conversation to compact", error=True)
+            return
+
+        keep_last: int | None = None
+        requested = args.strip()
+        if requested:
+            try:
+                keep_last = int(requested)
+            except ValueError:
+                chat.add_info_message(
+                    f"Invalid keep count: {requested}. Usage: /compactvision [keep]", error=True
+                )
+                return
+            if keep_last < 0:
+                chat.add_info_message(f"Keep count must be >= 0, got {keep_last}", error=True)
+                return
+
+        try:
+            result = self._runtime.compact_vision_now(keep_last)
+        except Exception as e:
+            chat.add_info_message(f"/compactvision failed: {e}", error=True)
+            return
+
+        if not result.fired:
+            chat.add_info_message(
+                f"Nothing to redact — {result.kept} image"
+                f"{'s' if result.kept != 1 else ''} in context, all within the keep count"
+            )
+            return
+
+        chat.add_info_message(
+            f"🖼 Vision compacted: {result.redacted} of {result.total_before} images "
+            f"redacted from context, {result.kept} kept — the model now sees "
+            "placeholders for the rest (re-readable via the read tool)"
+        )
+
+    def _handle_compacttools_command(self, args: str) -> None:
+        """Manual, LLM-free tool call compaction: redact all but the last result(s)."""
+        chat = self.query_one("#chat-log", ChatLog)
+
+        if self._is_running:
+            chat.add_info_message("Cannot compact tools while agent is running", error=True)
+            return
+        if self._runtime.session is None:
+            chat.add_info_message("No active session", error=True)
+            return
+        if not self._runtime.session.all_messages:
+            chat.add_info_message("No conversation to compact", error=True)
+            return
+
+        keep_last: int | None = None
+        requested = args.strip()
+        if requested:
+            try:
+                keep_last = int(requested)
+            except ValueError:
+                chat.add_info_message(
+                    f"Invalid keep count: {requested}. Usage: /compacttools [keep]", error=True
+                )
+                return
+            if keep_last < 0:
+                chat.add_info_message(f"Keep count must be >= 0, got {keep_last}", error=True)
+                return
+
+        try:
+            result = self._runtime.compact_tools_now(keep_last)
+        except Exception as e:
+            chat.add_info_message(f"/compacttools failed: {e}", error=True)
+            return
+
+        if not result.fired:
+            chat.add_info_message(
+                f"Nothing to redact — {result.kept} tool result"
+                f"{'s' if result.kept != 1 else ''} in context, all within the keep count"
+            )
+            return
+
+        chat.add_info_message(
+            f"🔧 Tool compacted: {result.redacted} of {result.total_before} results "
+            f"(~{result.chars_redacted:,} chars) redacted from context, {result.kept} kept "
+            "— the model now sees pointers for the rest (verbatim output stays "
+            "in the session file; re-run a call if you need it again)"
+        )
 
     def _format_session_label(self, message: str) -> str:
         return " ".join(message.split())

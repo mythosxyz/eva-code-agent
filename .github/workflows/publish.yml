@@ -7,8 +7,13 @@ on:
 permissions:
   contents: read
 
+# GitHub-hosted publish lane (github.com only; PyPI trusted publishing
+# needs github.com OIDC). Gated on github.com by server_url so a mirror on
+# a self-hosted act_runner forge never runs it there — the release build on
+# those forges is CI's wheel step (.github/workflows/ci.yml).
 jobs:
   build:
+    if: github.server_url == 'https://github.com'
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v6

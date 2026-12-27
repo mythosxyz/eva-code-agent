@@ -14,7 +14,14 @@ from ..core.types import (
     UserMessage,
 )
 from ..runtime import ConversationRuntime
-from ..session import CompactionEntry, CustomMessageEntry, MessageEntry, Session
+from ..session import (
+    CompactionEntry,
+    CustomMessageEntry,
+    MessageEntry,
+    Session,
+    ToolCompactionEntry,
+    VisionCompactionEntry,
+)
 from ..tools import BaseTool, get_tool, tools_by_name
 from .chat import ChatLog
 from .commands import CommandsMixin
@@ -133,6 +140,19 @@ class SessionUIMixin:
                     )
             elif isinstance(entry, CompactionEntry):
                 chat.add_compaction_message(entry.tokens_before)
+            elif isinstance(entry, VisionCompactionEntry):
+                chat.add_info_message(
+                    f"🖼 Vision compacted: {len(entry.redacted)} image"
+                    f"{'s' if len(entry.redacted) != 1 else ''} redacted from context, "
+                    f"{entry.kept} kept ({entry.reason})"
+                )
+            elif isinstance(entry, ToolCompactionEntry):
+                chat.add_info_message(
+                    f"🔧 Tool compacted: {len(entry.redacted)} result"
+                    f"{'s' if len(entry.redacted) != 1 else ''} "
+                    f"(~{entry.chars_redacted:,} chars) redacted from context, "
+                    f"{entry.kept} kept ({entry.reason})"
+                )
             elif isinstance(entry, CustomMessageEntry):
                 target_session_id = str(
                     (entry.details or {}).get("target_session_id") or ""

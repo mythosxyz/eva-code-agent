@@ -341,6 +341,7 @@ class ToolBlock(Static):
         self._awaiting_approval: bool = False
         self._approval_preview: str | None = None
         self._approval_selection: ApprovalResponse = ApprovalResponse.APPROVE
+        self._stream_preview: str | None = None
         self.add_class("tool-block")
         self._set_state(None)
 
@@ -387,7 +388,11 @@ class ToolBlock(Static):
             result.append_text(summary)
 
         if self._success is None and not self._awaiting_approval and not self._call_msg:
-            result.append(" ...", style=colors.dim)
+            if self._stream_preview:
+                result.append(" ")
+                result.append(self._stream_preview, style=colors.dim)
+            else:
+                result.append(" ...", style=colors.dim)
 
         return result
 
@@ -559,7 +564,13 @@ class ToolBlock(Static):
         return text
 
     def update_call_msg(self, call_msg: str) -> None:
+        self._stream_preview = None  # superseded by the final formatted call
         self._call_msg = call_msg
+        self.query_one("#tool-header", Label).update(self._format_header())
+
+    def update_stream_preview(self, preview: str) -> None:
+        """Live header text while this call's arguments are still streaming."""
+        self._stream_preview = preview
         self.query_one("#tool-header", Label).update(self._format_header())
 
     def set_result(
@@ -577,6 +588,7 @@ class ToolBlock(Static):
         self._images = images
         self._result_markup = markup
         self._success = success
+        self._stream_preview = None
         self._awaiting_approval = False
         self._set_state(success)
         self._render_result_output()

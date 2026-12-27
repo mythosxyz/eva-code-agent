@@ -149,6 +149,19 @@ class CompactionStartEvent:
 
 
 @dataclass
+class CompactionWarningEvent:
+    """Emitted when context usage crosses the warning threshold (configurable
+    via compaction.warning_threshold_percent), before actual compaction fires.
+
+    The agent has one full turn to react (typically flushing state to an
+    external memory system) before the next overflow check compacts.
+    """
+
+    type: Literal["compaction_warning"] = "compaction_warning"
+    usage_percent: float = 0.0
+
+
+@dataclass
 class CompactionEndEvent:
     type: Literal["compaction_end"] = "compaction_end"
     tokens_before: int = 0
@@ -156,9 +169,61 @@ class CompactionEndEvent:
     reason: str = ""  # why compaction aborted, empty on success
 
 
+@dataclass
+class VisionCompactedEvent:
+    """Emitted after in-window image redaction (vision compaction).
+
+    Fired by the automatic ``[vision].max_images`` threshold inside the agent
+    loop and by the manual ``/compactvision`` / ``eva ipc compactvision``
+    paths. Distinct from a text compaction: no summary, no rotation — older
+    images are swapped for placeholders so the request stays under the
+    provider's per-request image cap.
+    """
+
+    type: Literal["vision_compacted"] = "vision_compacted"
+    redacted: int = 0
+    kept: int = 0
+    limit: int = 0  # window limit that fired (0 = manual)
+    reason: str = "auto"  # "auto" | "manual"
+
+
+@dataclass
+class ToolCompactedEvent:
+    """Emitted after in-window tool output redaction (tool call compaction).
+
+    Fired by the automatic ``[tool_compaction].max_chars`` threshold inside
+    the agent loop and by the manual ``/compacttools`` / ``eva ipc
+    compacttools`` paths. Like vision compaction this is not a text
+    compaction: no summary, no rotation — old tool results are swapped for
+    loud pointers so the request body stays small while the session file
+    keeps the verbatim output.
+    """
+
+    type: Literal["tool_compacted"] = "tool_compacted"
+    redacted: int = 0
+    kept: int = 0
+    limit: int = 0  # char budget that fired (0 = manual)
+    chars_redacted: int = 0
+    reason: str = "auto"  # "auto" | "manual"
+
+
 # =================================================================================================
 # Other Events
 # =================================================================================================
+
+
+@dataclass
+class LoopDetectedEvent:
+    """Emitted when loop detection sees the agent repeating the identical tool
+    call. ``stopped=False`` is the nudge phase (a synthetic user message was
+    injected telling the model to change approach); ``stopped=True`` means the
+    run is being terminated with StopReason.LOOP.
+    """
+
+    type: Literal["loop_detected"] = "loop_detected"
+    tool_name: str = ""
+    repetitions: int = 0
+    stopped: bool = False
 
 
 @dataclass
@@ -219,6 +284,10 @@ Event = (
     | AgentEndEvent
     | TurnStartEvent
     | CompactionStartEvent
+    | CompactionWarningEvent
     | CompactionEndEvent
+    | VisionCompactedEvent
+    | ToolCompactedEvent
+    | LoopDetectedEvent
     | StreamEvent
 )

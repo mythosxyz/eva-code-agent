@@ -348,6 +348,8 @@ class ChatLog(VerticalScroll):
             ("/quit", "Quit (or ctrl+c twice)"),
             ("/clear", "Clear conversation history"),
             ("/compact", "Compact current conversation now"),
+            ("/compactvision", "Redact old images from context (keep the last)"),
+            ("/compacttools", "Redact old tool outputs from context (keep the last)"),
             ("/model", "Change model (/model gpt-4o)"),
             ("/themes", "Change UI theme (/themes gruvbox-dark)"),
             ("/permissions", "Change permission mode (/permissions auto)"),
@@ -537,6 +539,12 @@ class ChatLog(VerticalScroll):
         block = self._tool_blocks.get(tool_id)
         if block:
             block.update_call_msg(call_msg)
+            self._scroll_if_anchored(animate=False)
+
+    def update_tool_stream_preview(self, tool_id: str, preview: str) -> None:
+        block = self._tool_blocks.get(tool_id)
+        if block:
+            block.update_stream_preview(preview)
             self._scroll_if_anchored(animate=False)
 
     def show_tool_approval(

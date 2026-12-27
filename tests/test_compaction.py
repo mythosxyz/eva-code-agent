@@ -124,9 +124,10 @@ class TestSummaryMaxTokens:
     def test_returns_none_when_window_unknown(self):
         assert summary_max_tokens(None, 10_000, 16_384) is None
 
-    def test_returns_none_when_window_exhausted(self):
-        # conversation fills the window -> no room for a one-shot summary
-        assert summary_max_tokens(196_608, 196_500, 16_384) is None
+    def test_returns_zero_when_window_exhausted(self):
+        # conversation fills the window -> no room for a one-shot summary;
+        # 0 (not None) so callers know to SHRINK the request, not use defaults
+        assert summary_max_tokens(196_608, 196_500, 16_384) == 0
 
     def test_no_provider_default_uses_full_budget(self):
         assert summary_max_tokens(200_000, 10_000, None) == 200_000 - 10_000 - 256
@@ -370,9 +371,13 @@ class _TestCommandsApp(CommandsMixin):
         self._session = session
         self._provider = provider
         self._agent = SimpleNamespace(
-            system_prompt=system_prompt, config=AgentConfig(context_window=200_000)
+            system_prompt=system_prompt,
+            config=AgentConfig(context_window=200_000),
+            summariser_limits=lambda: (200_000, 16_384),
+            summariser_identity=lambda: ("mock-model", ""),
         )
         self._is_running = False
+        self._compacting = False
         self._chat = chat
         self._runtime = ConversationRuntime(
             cwd=str(session.cwd),
@@ -434,9 +439,11 @@ class TestCompactionUsageBacktracking:
         app = _TestCommandsApp(session=session, provider=provider, chat=fake_chat)
 
         async def _fake_summary(*args, **kwargs):
-            return "summary"
+            from kon.core.compaction import SummaryOutcome
 
-        monkeypatch.setattr("kon.runtime.generate_summary", _fake_summary)
+            return SummaryOutcome(text="summary", approach="single")
+
+        monkeypatch.setattr("kon.core.compaction.build_summary", _fake_summary)
 
         await app._do_compact()
 
@@ -448,6 +455,9 @@ class TestCompactionUsageBacktracking:
 
     @pytest.mark.asyncio
     async def test_manual_compaction_clamps_summary_max_tokens_with_default_context_window(self):
+        # The clamp keys off the estimated REQUEST size (the exact text the
+        # summarisation call re-sends), not the live-window usage: a big
+        # segment near the default window must squeeze the output budget.
         session = Session.in_memory()
         session.append_message(UserMessage(content="hi"))
         session.append_message(
@@ -456,6 +466,8 @@ class TestCompactionUsageBacktracking:
                 usage=Usage(input_tokens=183_605, output_tokens=10),
             )
         )
+        # ~780K chars of segment text -> ~195K estimated request tokens
+        session.append_message(UserMessage(content="x" * 780_000))
 
         provider = _RecordingProvider(max_tokens=16_384)
         app = _TestCommandsApp(session=session, provider=provider, chat=None)
@@ -467,7 +479,7 @@ class TestCompactionUsageBacktracking:
         assert result.tokens_before == 183_615
         assert provider.stream_max_tokens is not None
         assert provider.stream_max_tokens < 16_384
-        assert 183_615 + provider.stream_max_tokens < 200_000
+        assert 780_000 // 4 + provider.stream_max_tokens < 200_000
 
     @pytest.mark.asyncio
     async def test_auto_compaction_uses_latest_assistant_with_usage(self, monkeypatch):
@@ -502,9 +514,11 @@ class TestCompactionUsageBacktracking:
         )
 
         async def _fake_summary(*args, **kwargs):
-            return "summary"
+            from kon.core.compaction import SummaryOutcome
 
-        monkeypatch.setattr("kon.loop.generate_summary", _fake_summary)
+            return SummaryOutcome(text="summary", approach="single")
+
+        monkeypatch.setattr("kon.loop.build_summary", _fake_summary)
 
         events = [e async for e in agent._check_compaction(StopReason.STOP, "system", None)]
         assert [e.type for e in events] == ["compaction_start", "compaction_end"]
@@ -519,8 +533,9 @@ class TestCompactionUsageBacktracking:
 
     @pytest.mark.asyncio
     async def test_auto_compaction_clamps_summary_max_tokens(self):
-        # Reproduces issue #91: a conversation just over the threshold would
-        # request the provider's full default output budget and 400 by a token.
+        # Reproduces issue #91 (and the production 1043871+16384 400): the summary
+        # request's output budget is clamped against the estimated REQUEST
+        # size — a segment near the window must not ask for the full default.
         session = Session.in_memory()
         session.append_message(UserMessage(content="hi"))
         session.append_message(
@@ -529,8 +544,10 @@ class TestCompactionUsageBacktracking:
                 usage=Usage(input_tokens=180_225, output_tokens=10),
             )
         )
+        # ~700K chars of segment text -> ~175K estimated request tokens.
+        session.append_message(UserMessage(content="x" * 700_000))
 
-        # window 196_608, default output 16_384 -> raw request would be 196_619.
+        # window 196_608, default output 16_384.
         provider = _RecordingProvider(max_tokens=16_384)
         agent = Agent(
             provider=provider,
@@ -542,10 +559,10 @@ class TestCompactionUsageBacktracking:
 
         events = [e async for e in agent._check_compaction(StopReason.STOP, "system", None)]
         assert [e.type for e in events] == ["compaction_start", "compaction_end"]
-        # input (180_235) + output must stay under the 196_608 window
+        # request (~175K) + output must stay under the 196_608 window
         assert provider.stream_max_tokens is not None
         assert provider.stream_max_tokens < 16_384
-        assert 180_235 + provider.stream_max_tokens < 196_608
+        assert 175_000 + provider.stream_max_tokens < 196_608
 
 
 # ---------------------------------------------------------------------------

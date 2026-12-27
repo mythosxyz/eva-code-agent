@@ -4,6 +4,8 @@ commands typed at the prompt."""
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 from collections import deque
 from typing import TYPE_CHECKING, Any
 
@@ -15,8 +17,10 @@ from ..events import (
     AgentStartEvent,
     CompactionEndEvent,
     CompactionStartEvent,
+    CompactionWarningEvent,
     ErrorEvent,
     InterruptedEvent,
+    LoopDetectedEvent,
     RetryEvent,
     TextDeltaEvent,
     TextEndEvent,
@@ -25,12 +29,15 @@ from ..events import (
     ThinkingEndEvent,
     ThinkingStartEvent,
     ToolApprovalEvent,
+    ToolArgsDeltaEvent,
     ToolArgsTokenUpdateEvent,
+    ToolCompactedEvent,
     ToolEndEvent,
     ToolResultEvent,
     ToolStartEvent,
     TurnEndEvent,
     TurnStartEvent,
+    VisionCompactedEvent,
     WarningEvent,
 )
 from ..notify import NotificationEvent, notify
@@ -40,9 +47,54 @@ from ..tools import get_tool
 from ..tools.bash import BashParams, BashTool
 from .chat import ChatLog
 from .queue_ui import QueuedPrompt, _unpack_queue_item
-from .widgets import InfoBar, StatusLine
+from .widgets import InfoBar, StatusLine, format_path
 
 _NOTIFY_EVENTS = (AgentEndEvent, ToolApprovalEvent)
+
+_TOOL_PREVIEW_TRIM_LEN = 64
+_TOOL_PREVIEW_UPDATE_EVERY = 4
+
+# String values of these argument keys identify what the call targets (file,
+# command, URL...). Preferred over "first value wins" so the header names the
+# target even when the model orders big content fields first.
+_IDENTITY_ARG_KEYS = frozenset({"path", "file_path", "command", "url", "query", "pattern"})
+
+# One complete "key": "value" pair inside (possibly still-streaming) JSON tool
+# arguments. Requires a closed value string, so half-streamed values never match.
+_PARTIAL_ARG_PAIR_RE = re.compile(r'"((?:[^"\\]|\\.)*)"\s*:\s*"((?:[^"\\]|\\.)*)"')
+
+
+def _preview_from_partial_args(partial_args: str) -> str | None:
+    """Live header text for a tool call whose JSON arguments are still streaming.
+
+    Long tool calls (a 250-line write) stream arguments for tens of seconds
+    before ToolEndEvent lands; this distils the partial JSON into what the
+    finished header will say — the identifying value (path/command/...) once
+    its string has fully arrived, plus streamed line progress. Returns None
+    while nothing usable has arrived.
+    """
+    pairs = _PARTIAL_ARG_PAIR_RE.findall(partial_args)
+    if not pairs:
+        return None
+    identity_pair = next(((k, v) for k, v in pairs if k.lower() in _IDENTITY_ARG_KEYS), None)
+    key, raw_value = identity_pair if identity_pair is not None else pairs[0]
+    try:
+        value = json.loads(f'"{raw_value}"').strip()
+    except ValueError:
+        return None
+    if not value:
+        return None
+    if key.lower() in ("path", "file_path"):
+        value = format_path(value)
+    preview = next((line.strip() for line in value.split("\n") if line.strip()), "…")
+    if len(preview) > _TOOL_PREVIEW_TRIM_LEN:
+        preview = preview[: _TOOL_PREVIEW_TRIM_LEN - 1] + "…"
+    # Newlines inside streamed JSON strings arrive as \n escapes, so the raw
+    # count tracks how much content has streamed (write/edit bodies).
+    lines = partial_args.count("\\n")
+    if lines > 1:
+        preview = f"{preview} · {lines} lines"
+    return preview
 
 
 class AgentRunnerMixin:
@@ -52,6 +104,9 @@ class AgentRunnerMixin:
     _interrupt_requested: bool
     _abort_shown: bool
     _current_block_type: str | None
+    _tool_args_buffers: dict[str, str]
+    _tool_args_preview_counts: dict[str, int]
+    _tool_args_previews: dict[str, str]
     _stream_started: bool
     _hide_thinking: bool
     _approval_future: asyncio.Future[ApprovalResponse] | None
@@ -89,6 +144,8 @@ class AgentRunnerMixin:
                 return None
             if event.stop_reason == StopReason.ERROR:
                 return "error"
+            if event.stop_reason == StopReason.LOOP:
+                return "error"
             return "completion"
         if isinstance(event, ToolApprovalEvent):
             return "permission"
@@ -116,6 +173,9 @@ class AgentRunnerMixin:
             self._steer_event = asyncio.Event()
             self._abort_shown = False
             self._current_block_type = None
+            self._tool_args_buffers = {}
+            self._tool_args_preview_counts = {}
+            self._tool_args_previews = {}
             if self._interrupt_requested:
                 self._cancel_event.set()
 
@@ -246,10 +306,27 @@ class AgentRunnerMixin:
                 status.increment_tool_calls()
                 status.set_streaming_tokens(0)  # Reset token count for new tool
 
+            case ToolArgsDeltaEvent(tool_call_id=id, delta=d):
+                buffer = self._tool_args_buffers.get(id, "") + d
+                self._tool_args_buffers[id] = buffer
+                count = self._tool_args_preview_counts.get(id, 0) + 1
+                self._tool_args_preview_counts[id] = count
+                # Until the first usable preview lands, try every delta (the
+                # target path usually completes within the first few); after
+                # that refresh on a fixed cadence to keep fast streams cheap.
+                if id not in self._tool_args_previews or count % _TOOL_PREVIEW_UPDATE_EVERY == 0:
+                    preview = _preview_from_partial_args(buffer)
+                    if preview:
+                        self._tool_args_previews[id] = preview
+                        chat.update_tool_stream_preview(id, preview)
+
             case ToolArgsTokenUpdateEvent(token_count=tc):
                 status.set_streaming_tokens(tc)
 
             case ToolEndEvent(tool_call_id=id, display=display):
+                self._tool_args_buffers.pop(id, None)
+                self._tool_args_preview_counts.pop(id, None)
+                self._tool_args_previews.pop(id, None)
                 chat.update_tool_call_msg(id, display)
 
             case ToolApprovalEvent(tool_call_id=id, tool_name=name, display=disp, future=f):
@@ -299,6 +376,23 @@ class AgentRunnerMixin:
                     chat.end_block()
                     self._current_block_type = None
 
+            case LoopDetectedEvent(tool_name=name, repetitions=reps, stopped=stopped):
+                if self._current_block_type:
+                    chat.end_block()
+                    self._current_block_type = None
+                if stopped:
+                    chat.add_info_message(
+                        f"Loop detected: '{name}' called {reps}x in a row with identical "
+                        "arguments — agent stopped (see agent.loop_stop_repetitions)",
+                        error=True,
+                    )
+                else:
+                    chat.add_info_message(
+                        f"Possible loop: '{name}' repeated {reps}x - "
+                        "agent nudged to change approach",
+                        warning=True,
+                    )
+
             case CompactionStartEvent():
                 if self._current_block_type:
                     chat.end_block()
@@ -313,6 +407,27 @@ class AgentRunnerMixin:
                     chat.show_status(msg)
                 else:
                     chat.add_compaction_message(tb)
+
+            case CompactionWarningEvent(usage_percent=pct):
+                chat.add_info_message(
+                    f"⚠ Context at {pct}% — compaction soon; flush external memory if needed",
+                    warning=True,
+                )
+
+            case VisionCompactedEvent(redacted=n, kept=k, reason=why):
+                label = "vision compaction" if why == "auto" else "/compactvision"
+                chat.add_info_message(
+                    f"🖼 {label}: {n} image{'s' if n != 1 else ''} redacted from context, "
+                    f"{k} kept (redacted images can be re-read with the read tool)"
+                )
+
+            case ToolCompactedEvent(redacted=n, kept=k, chars_redacted=c, reason=why):
+                label = "tool compaction" if why == "auto" else "/compacttools"
+                chat.add_info_message(
+                    f"🔧 {label}: {n} tool result{'s' if n != 1 else ''} (~{c:,} chars) "
+                    f"redacted from context, {k} kept (redacted output is verbatim in the "
+                    "session file — re-run a call to see it again)"
+                )
 
             case RetryEvent(attempt=a, total_attempts=t, delay=d, error=e):
                 msg = f"Request failed (attempt {a}/{t}), retrying in {d}s; Error: {e}"

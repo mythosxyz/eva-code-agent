@@ -24,22 +24,53 @@ def is_image_file(path: str) -> bool:
     return get_mime_type(path) is not None
 
 
-def resize_image(data: bytes, mime_type: str) -> tuple[bytes, str, str | None]:
+def _configured_limits() -> tuple[int, int]:
+    """(max_dimension, max_bytes) from [vision] config; module defaults on failure."""
+    try:
+        from ..config import get_config
+
+        vision = get_config().vision
+        return vision.max_dimension, vision.max_bytes
+    except Exception:
+        return MAX_DIMENSION, MAX_BYTES
+
+
+def resize_image(
+    data: bytes, mime_type: str, max_dimension: int | None = None, max_bytes: int | None = None
+) -> tuple[bytes, str, str | None]:
     """
     Resize image if needed to stay within limits.
+
+    ``max_dimension`` caps each side in pixels, ``max_bytes`` the encoded
+    payload size. Both default to the [vision] ``max_dimension`` /
+    ``max_bytes`` settings from config.toml (module constants as the
+    fallback); 0 disables a cap. The caps matter even for vision-capable
+    main models: the base64 payload replays in every API request until
+    compaction, and providers cap the whole request body (OpenRouter
+    rejects >30 MB).
 
     Returns (data, mime_type, resize_note).
     If Pillow is not available, returns original image unchanged.
     """
+    if max_dimension is None or max_bytes is None:
+        cfg_dimension, cfg_bytes = _configured_limits()
+        if max_dimension is None:
+            max_dimension = cfg_dimension
+        if max_bytes is None:
+            max_bytes = cfg_bytes
+
     try:
         from PIL import Image
     except ImportError:
         return data, mime_type, None
 
-    if len(data) <= MAX_BYTES:
+    def fits_bytes(size: int) -> bool:
+        return max_bytes <= 0 or size <= max_bytes
+
+    if fits_bytes(len(data)):
         img = Image.open(io.BytesIO(data))
         width, height = img.size
-        if width <= MAX_DIMENSION and height <= MAX_DIMENSION:
+        if max_dimension <= 0 or (width <= max_dimension and height <= max_dimension):
             return data, mime_type, f"[{width}x{height}]"
 
     img = Image.open(io.BytesIO(data))
@@ -49,12 +80,12 @@ def resize_image(data: bytes, mime_type: str) -> tuple[bytes, str, str | None]:
         img = img.convert("RGB")
 
     width, height = original_width, original_height
-    if width > MAX_DIMENSION:
-        height = int(height * MAX_DIMENSION / width)
-        width = MAX_DIMENSION
-    if height > MAX_DIMENSION:
-        width = int(width * MAX_DIMENSION / height)
-        height = MAX_DIMENSION
+    if max_dimension > 0 and width > max_dimension:
+        height = int(height * max_dimension / width)
+        width = max_dimension
+    if max_dimension > 0 and height > max_dimension:
+        width = int(width * max_dimension / height)
+        height = max_dimension
 
     if (width, height) != (original_width, original_height):
         img = img.resize((width, height), Image.Resampling.LANCZOS)
@@ -70,7 +101,7 @@ def resize_image(data: bytes, mime_type: str) -> tuple[bytes, str, str | None]:
         return buf.getvalue(), f"image/{fmt.lower()}"
 
     png_data, png_mime = encode_image("PNG")
-    if len(png_data) <= MAX_BYTES:
+    if fits_bytes(len(png_data)):
         if (width, height) != (original_width, original_height):
             resize_note = f"[{width}x{height}, resized from {original_width}x{original_height}]"
         else:
@@ -80,7 +111,7 @@ def resize_image(data: bytes, mime_type: str) -> tuple[bytes, str, str | None]:
     jpeg_data, jpeg_mime = encode_image("JPEG")
     for quality in JPEG_QUALITY_STEPS:
         jpeg_data, jpeg_mime = encode_image("JPEG", quality)
-        if len(jpeg_data) <= MAX_BYTES:
+        if fits_bytes(len(jpeg_data)):
             resize_note = (
                 f"[{width}x{height}, resized from "
                 f"{original_width}x{original_height}, quality={quality}]"

@@ -2,9 +2,64 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## 0.5.5 - 2026-12-27
 
-- No changes yet.
+The steward release — kon carried forward. Upstream kon retired at 0.4.3;
+this is the fork's first public release, published to PyPI as
+`kon-coding-agent` with the public head at
+[github.com/mythosxyz/eva-code-agent](https://github.com/mythosxyz/eva-code-agent)
+(project page: [mythos.xyz](https://mythos.xyz)). A kon user upgrades with
+`uv tool install --upgrade kon-coding-agent` and nothing else changes.
+
+Relative to upstream's final cut (0.4.3), the steward program delivers the
+durable compaction system, context-window management, agent-loop
+robustness, resumable headless sessions, and the live tool-call stream
+preview — the full detail is in the 0.5.4 entry below. This cut also fixes
+the CI lanes for the public head: the GitHub-hosted lanes (test + PyPI
+trusted publishing) now run on github.com, while the self-contained lane
+keeps covering self-hosted act_runner mirrors.
+
+## 0.5.4 - 2026-12-26
+
+The fork-init cut. Upstream kon retired at 0.4.3 (its final commit asks the
+community to fork and maintain it — see `FORK.md`); this release carries kon
+forward as that fork, porting the kon-serving improvements hardened in the
+maintainers' production agent fleet while leaving that fleet's automation
+surfaces (heartbeat, cron, IPC, day/sleep, personas) out of the kernel.
+Version jumps to mark the fork's first release.
+
+### Added
+
+- **The durable compaction program.** Compaction is no longer one fragile LLM call:
+  - a compaction **delegate model** (`[compaction].model/provider/base_url/api_key`) so a cheap long-context model summarises instead of the main one, with a chunked oversize guard for inputs past the delegate's window;
+  - a **pre-compaction warning** (`compaction.warning_threshold_percent` + `warning_prompt`): one full turn to flush state to external memory before raw turns are summarised away, with a `⚠ Context at N%` TUI banner;
+  - configurable prose for every compaction prompt (`manual_summary_prompt`, `auto_summary_prompt`, `continue_prompt` — empty = built-in default);
+  - failure is no longer silent or fatal: stream errors surface, empty responses auto-recover, and the **durable retry ladder** (single call → chunked reduction → fine chunked → deterministic stub, `compaction.stub_fallback`) always lands a boundary so the window actually shrinks;
+  - summarisation reads the **post-boundary segment** (`segment_messages`) with the previous briefing threaded through (`last_summary`), sizes requests by the summariser's own dialect (**LLM parameter manifest**), calibrates its estimator against the provider's real token counts, and caps tool-result replay (`summary_tool_result_chars`);
+  - **emergency over-length recovery** (`compaction.emergency_overflow_retry`): an over-length request compacts immediately and retries the turn once instead of ending the run above the window;
+  - ESC/cancel aborts compaction cleanly (cancel_event plumbed through the summary path).
+- **Vision, handled.** A **vision delegate** (`[vision]` config) diverts image reads to a vision-capable model so raw base64 never reaches a vision-less main model (the read tool refuses with an explanation instead of breaking the session); **vision compaction** (`[vision].max_images`/`keep_last`, `/compactvision [keep]`) redacts old images from the LLM view with loud `[IMAGE REDACTED]` placeholders that survive resume while the session file keeps every payload; configurable image reduction (`[vision].max_dimension`/`max_bytes`); and a request-surface ban (`[vision] images = false`) that empties the window of base64 entirely.
+- **Tool call compaction** (`[tool_compaction].max_chars`, `/compacttools [keep]`): stale tool output — huge, replayed every request, needed once — is redacted from the LLM view behind a loud `[TOOL OUTPUT REDACTED]` pointer (tool name, size, how to get it back) while the session file keeps the verbatim text. Hysteresis on both redaction paths: after a compaction the window rebuilds from `keep_last` instead of re-firing per message.
+- **Tool config safety + prose overrides.** Any tool can be disabled via `[tools].disabled` (not advertised, refuses execution if called anyway), and per-tool `[tools.overrides.<name>]` tables redefine the description sent to the model and the prompt guidelines appended to the system prompt.
+- **Loop detection** — stop agents that are genuinely stuck. Every tool call is fingerprinted (name + canonical argument JSON); `loop_nudge_repetitions` (3) consecutive identical calls inject a "you are repeating yourself" nudge, `loop_stop_repetitions` (6) end the run with the new `StopReason.LOOP` (headless exit code 4). A different call resets the streak; streaks reset at compaction boundaries.
+- **Stream-level watchdog** (`llm.stream_stall_timeout_seconds`, default 120s, `0` disables): a stream that goes silent mid-response — alive at TCP, fed by keep-alives, invisible to every existing timeout — is cancelled and retried instead of hanging the turn for hours.
+- **Resumable non-interactive sessions.** `-p/--prompt` now combines with `-c/--continue` and `-r/--resume`: a headless run appends its turn to an existing session instead of vanishing (the first run reports `session: <id>` on stderr). A pid-stamped cross-process lock (`kon.session_lock`, stale-lock self-healing) makes a second concurrent resume of the same session exit 2 cleanly instead of interleaving JSONL appends, and a run that fails before the first reply still anchors its session file so the next dispatch resumes it.
+- **Live tool-call stream preview.** While the model streams tool arguments, the TUI header now shows the identifying value as it completes (path / command / URL — home-shortened, first line, 64 chars) plus streamed line progress (`~/docs/PRD.md · 132 lines`), instead of minutes of dead air.
+- `kon.version` resolves the installed dist by candidate names (`kon-coding-agent`, `eva-coding-agent`) plus a `packages_distributions` sweep, so version reporting can't go stale when the package ships under another dist name.
+
+### Fixed
+
+- Silent TUI during long tool-call streams — the "asked for two lengthy PRDs, no feedback until both writes landed (~250 lines each)" report. kon collects tool calls while the model streams them, and the TUI only showed the tool block after the whole stream finished: during a 250-line `write` the header sat at `✎ write ...` with nothing but the status-line token counter for the entire generation — minutes of apparent dead air. The runner was already emitting `ToolArgsDeltaEvent`s that no UI surface consumed; now the TUI distils the partial JSON into a live header preview (`kon.ui.agent_runner._preview_from_partial_args`): the identifying value (path / command / URL / query — preferred over big content fields the model may order first, home-shortened, first line only, truncated at 64 chars) appears as soon as its string completes in the stream, followed by streamed line progress counted from `\n` escapes (`~/docs/PRD.md · 132 lines`). `ToolBlock.update_stream_preview` renders it dim in the running header in place of the bare `...`, and it is dropped when the final formatted call (`ToolEndEvent`) lands. Updates are throttled — every delta until the first usable preview lands (identity values complete early), then every 4th delta; per-call buffers reset at ToolEnd and at run start, so nothing accumulates. Runner and helper pinned by `tests/ui/test_tool_stream_preview.py`.
+
+- **Compaction sent image base64 to the summarisation delegate** — the production failure this program answers (`/compact` on a fleet workstation, 400 "Input too long 1072467 input tokens, limit is 1048576" against a long-context DeepSeek delegate on an OpenAI-compatible endpoint while the status line showed a comfortable 289K/1M). The session carried two sidecar screenshots (934KB + 1.4MB base64, re-inlined in memory on load); the compaction path summarises `all_messages` (unredacted by design), the OpenAI-compatible provider serialised both images as `data:` payloads, and DeepInfra's endpoint tokenised the base64 as text at ~2.2 chars/token — the two pictures alone were the million-token request. Nothing could see them coming: `estimate_tokens` counted only `.text`, so the `summary_input_token_cap` gate (tuned to 900K on that host) measured ~183K tokens and took the single-call path, and the operator's `/compacttools 0` + `/compactvision 0` rescue couldn't help because redaction markers only rewrite the LLM window (`session.messages`), never `all_messages` — every retry re-sent the same bytes and failed the same way. Three changes: **(1)** `_strip_tool_machinery` now swaps image payloads for `[image omitted: <name>]` text placeholders (a summary can't describe pixels; delegates on text endpoints just burn tokens on base64) — the summarisation request is text-only by construction, for both the auto-overflow and `/compact` paths; **(2)** `estimate_tokens` counts image base64 at the tokenizer's real rate (~2 chars/token, deliberately over-counted) and tool-call arguments, so any future sizing decision sees megabytes that used to be invisible; **(3)** `build_summary` sizes the cap gate on the sanitised messages — the exact text that reaches the delegate — so stripped images neither push a small request onto the chunked path nor hide behind it. Verified against the failing session: the compaction request drops from ~1.07M tokens to ~781K chars of text (~200-310K real tokens), single call, zero base64. Regression tests in `tests/test_compaction_image_payloads.py`.
+
+- Stream-level watchdog — stalled API streams no longer hang the turn forever. An established stream that goes silent mid-response (tokens partially delivered, upstream stops sending) stays alive at the TCP level, and SSE keep-alive comments keep resetting the transport read timeout, so neither `tool_call_idle_timeout_seconds` (idle *between* tool calls) nor `request_timeout_seconds` (connection establishment/errors) ever fires. `LLMStream` now bounds the gap between consecutive stream parts with `llm.stream_stall_timeout_seconds` (default 120s, `0` disables): on expiry the underlying read is cancelled and a `StreamStallError` part (a `StreamError` subtype) is delivered, so every stream consumer fails fast — including the compaction and vision delegates, which used to hang just as silently. In the turn runner a mid-stream stall outside a tool call discards the partial response (nothing is persisted mid-turn, so the turn context is intact), retries the request with the normal backoff, and only after the retries are exhausted ends the turn with a surfaced error (`StopReason.ERROR`). Stalls while tool-call arguments are streaming keep the existing lenient finalize-and-continue behavior (truncated calls are skipped at execution time). Default is generous on purpose: some models think for minutes before their first token, and the timeout also bounds time-to-first-token, so raise it (or disable) for slow-thinking models.
+- Loop detection — stop agents that are genuinely stuck. Every tool call is fingerprinted (tool name + canonical argument JSON) and tracked across turns; `loop_nudge_repetitions` (default 3) consecutive identical calls inject a synthetic user message telling the agent it is repeating itself and to change approach (once per streak, prose overridable via `agent.loop_nudge_prompt` with `{tool}`/`{count}` placeholders), and `loop_stop_repetitions` (default 6) ends the run with the new `StopReason.LOOP` (headless exit code 4) instead of burning the remaining `max_turns` on identical retries. Any different tool call resets the streak, and streaks are reset at compaction boundaries since the context that produced them is gone. A new `loop_detected` event (nudge and stop phases) is rendered in the TUI, and loop-stopped headless runs exit with code 4 and raise an error-style desktop notification. Tool results are deliberately not inspected — a polling agent legitimately waits on identical calls whose results only change at the end — and the nudge-first staging is what keeps healthy agents from being stopped. Either stage disables with `0`.
+- Config safety for the whole toolset: any tool can now be disabled via `[tools].disabled` in `config.toml` (not just the extra ones). Disabled tools are not advertised to the model and refuse execution if the model tries to call them anyway.
+- Tool prose is now configurable. Per-tool `[tools.overrides.<name>]` tables redefine the `description` sent to the model and the `prompt_guidelines` appended to the system prompt, the same way the compaction prompts are overridable (empty = built-in defaults).
+- Vision delegate (`[vision]` config section): the second delegate, after the compaction delegate. When configured, the read tool diverts images to a vision-capable model and returns its text description — raw base64 never reaches the main model. The description prompt is redefinable via `[vision].description_prompt`. Delegate failures never fall back to base64 (that is what breaks vision-less sessions).
+- The read tool now refuses image reads with an explanatory message when the main model is known (via the model catalog) to lack vision support and no vision delegate is configured, instead of returning base64 data that the API rejects — which used to break the whole session until the offending turns were removed from the session file by hand.
+- Compaction prompt prose is now fully configurable. Three new `[compaction]` keys override the previously hardcoded prompts (empty = built-in default): `manual_summary_prompt` (sent to the compaction delegate on `/compact`), `auto_summary_prompt` (sent to the delegate on automatic overflow compaction, including the chunked-reduction path), and `continue_prompt` (the synthetic user message injected into the agent's context after an auto-compaction when `on_overflow = "continue"`). This is a safety valve: a small delegate model plus ambiguous default prose has led agents to misread their post-compaction instructions.
 
 ## 0.4.3 - 2026-09-21
 
@@ -41,7 +96,7 @@ All notable changes to this project will be documented in this file.
 - Added GPT-5.6 Codex, xAI Grok 4.5, and GLM-5.2 model support.
 - Added image attachments from the clipboard and clearer attachment highlighting.
 - Added shell prompt modes and support for opening URLs from assistant responses.
-- Added `ui.hidden_models` config to filter providers or individual models from the `/model` picker.
+- Added `ui.hidden_models` config to hide models from the `/model` picker. Use a provider name to hide all its models, or `provider:model` to hide a specific model.
 
 ### Changed
 

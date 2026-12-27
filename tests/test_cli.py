@@ -3,6 +3,9 @@ import sys
 import pytest
 
 from kon.cli import build_parser, main
+from kon.core.types import UserMessage
+from kon.llm.providers.mock import MockProvider
+from kon.session import Session
 
 
 def test_prompt_flag_takes_value():
@@ -28,9 +31,51 @@ def test_option_after_bare_prompt_falls_back_to_stdin():
     assert args.model == "x"
 
 
-@pytest.mark.parametrize("flag", [["-c"], ["-r", "abc123"]])
-def test_resume_flags_rejected_with_prompt(monkeypatch, flag):
-    monkeypatch.setattr(sys, "argv", ["kon", "-p", "x", *flag])
+@pytest.mark.parametrize("flags", [["-c"], ["-r", "abc123"]])
+def test_prompt_combines_with_resume_flags(flags):
+    args = build_parser().parse_args(["-p", "x", *flags])
+    assert args.prompt == "x"
+    assert args.continue_recent == ("-c" in flags)
+    assert args.resume_session == ("abc123" if "-r" in flags else None)
+
+
+def test_prompt_with_continue_and_resume_is_mutually_exclusive(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["kon", "-p", "x", "-c", "-r", "abc123"])
     with pytest.raises(SystemExit) as exc:
         main()
     assert exc.value.code == 2
+
+
+def test_prompt_resume_end_to_end(monkeypatch, tmp_path, capsys):
+    """Regression: exercise the full -p resume CLI wiring with a mock provider —
+    two headless runs accumulate turns in one session."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "kon.runtime.create_provider",
+        lambda api_type, config: MockProvider(config, scenario="simple_text"),
+    )
+
+    monkeypatch.setattr(sys, "argv", ["kon", "-p", "night one"])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 0
+    stderr = capsys.readouterr().err
+    session_id = next(
+        line.split(" ", 1)[1].strip()
+        for line in stderr.splitlines()
+        if line.startswith("session: ")
+    )
+
+    monkeypatch.setattr(sys, "argv", ["kon", "-p", "night two", "-r", session_id])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 0
+
+    info = next(s for s in Session.list(str(tmp_path)) if s.id == session_id)
+    loaded = Session.load(info.path)
+    prompts = [
+        m.content
+        for m in loaded.all_messages
+        if isinstance(m, UserMessage) and isinstance(m.content, str)
+    ]
+    assert prompts == ["night one", "night two"]

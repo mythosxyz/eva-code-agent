@@ -14,6 +14,16 @@ tool_call_idle_timeout_seconds = 180
 # HTTP request timeout for LLM API calls (in seconds).
 # Local models (e.g. llama.cpp) may need a higher value for long compaction requests.
 request_timeout_seconds = 600
+# Stream watchdog: abort an in-flight stream that goes silent. If no SSE event
+# (token, thinking delta, tool-call delta) arrives for this many seconds on an
+# established stream, the stream is aborted and the request retried. Covers
+# mid-response stalls where the connection stays alive at the TCP level —
+# neither tool_call_idle_timeout_seconds (between tool calls) nor
+# request_timeout_seconds (connection setup/errors) fires on those, so the turn
+# would hang forever. Generous by default: some models think for minutes
+# before the first token; once streaming starts, inter-token gaps are
+# sub-second. 0 disables the watchdog.
+stream_stall_timeout_seconds = 120
 
 [llm.auth]
 # Auth policy for OpenAI-compatible and Anthropic-compatible endpoints.
@@ -47,6 +57,61 @@ on_overflow = "continue" # "continue" or "pause"
 # Safety margin reserved before the model context window is treated as full.
 # Larger values make kon compact earlier.
 buffer_tokens = 20000
+# Warn the agent this many percent before the context is full. Set to 0
+# (default) to disable. Example: 80 means "warn at 80% of usable context".
+# Useful when the agent has access to an external memory system (mem, recall,
+# notes CLIs): the warning prompt gives them one full turn to flush important
+# state before compaction summarises and discards raw turns.
+warning_threshold_percent = 0.0
+# Prompt injected as a user message when the warning threshold is hit.
+# Defaulted at runtime if empty.
+warning_prompt = ""
+# Compaction delegate: route generate_summary through a different model.
+# Useful when the main agent has a small context window but a larger/cheaper
+# model (e.g. DeepSeek-V4-Flash with 1M context, or a local Gemma) can
+# summarise better and at lower cost. If `model` is empty, compaction uses
+# the main provider. Examples:
+#   model = "deepseek-v4-flash"
+#   provider = "deepseek"
+#   base_url = ""  # leave empty to use the model's default
+#   api_key = ""   # leave empty to fall back to DEEPSEEK_API_KEY env var
+model = ""
+provider = ""
+base_url = ""
+api_key = ""
+# Hard cap on summarisation input size in tokens. If all_messages roughly
+# exceeds this, Eva builds the summary via a chunked reduction instead of
+# one big LLM call. 0 = always single-call (with auto-recovery: if a single
+# call returns empty, Eva retries with chunking).
+#
+# IMPORTANT: advertised model context limits are often smaller than reality.
+# DeepSeek-V4-Flash advertises 1M but DeepInfra silently returns empty
+# output above ~96K. Set this to a value you've verified works for your
+# delegate; default 200000 is a safe-but-not-paranoid starting point.
+summary_input_token_cap = 200000
+# --- Prompt overrides (empty = built-in defaults) ---------------------------
+# The exact prose kon sends around compaction. These are safety valves:
+# a small compaction delegate (e.g. Gemma-4-E2B class) can misread an
+# ambiguous prompt, and the message the agent receives right after losing
+# its context shapes what it does next. Override any of them to keep the
+# wording explicit for your models.
+#
+# Prompt sent to the DELEGATE model on manual compaction (/compact).
+# The default asks for a structured handoff summary (Goal / Instructions /
+# Discoveries / Accomplished / Relevant files).
+manual_summary_prompt = ""
+# Prompt sent to the DELEGATE model on automatic compaction (context
+# overflow). Same default as manual; set separately if you want overflow
+# summaries to be tighter (they run mid-task, latency matters more).
+auto_summary_prompt = ""
+# Synthetic user message injected into the AGENT's context after an
+# automatic compaction when on_overflow = "continue". Default:
+#   "Continue if you have next steps, or stop and ask for clarification if
+#    you are unsure how to proceed..."
+# Keep this explicit: vague "continue all tasks"-style wording has caused
+# agents to invent work (and in one incident nearly delete files) right
+# after compaction.
+continue_prompt = ""
 
 [agent]
 # Maximum assistant/tool loop turns kon may use for a single user request.
@@ -56,10 +121,37 @@ default_context_window = 200000
 # Seconds to wait after each completed LLM turn before starting the next one.
 # Useful for staying under provider rate limits. 0 disables the cooldown.
 turn_cooldown_seconds = 0
+# Loop detection — stop agents that are genuinely stuck. Every tool call is
+# fingerprinted (tool name + arguments); this many CONSECUTIVE identical calls
+# triggers first a nudge (a synthetic user message telling the agent it is
+# repeating itself, once per streak) and then a hard stop with exit reason
+# "loop". Any different tool call resets the streak. 0 disables the stage.
+loop_nudge_repetitions = 3
+loop_stop_repetitions = 6
+# Override the nudge message ({tool} and {count} placeholders available).
+loop_nudge_prompt = ""
 
 [tools]
 # Additional opt-in built-in tools to expose beyond the default tool set.
 extra = ["web_search", "web_fetch"]
+# Disable ANY tool by name (not just extras) — e.g. ["bash", "web_search"].
+# Disabled tools are not advertised to the model and refuse execution if the
+# model tries to call them anyway. Use to hard-disable unsafe or unusable
+# tools for a given agent (e.g. read on a vision-less model, bash in
+# sandboxes).
+disabled = []
+
+# Per-tool overrides: redefine what the model is told about a tool, the same
+# way [compaction] prompt overrides redefine compaction prose. Keys are tool
+# names; both fields are optional and empty = tool defaults.
+#   description      — the tool description sent to the model.
+#   prompt_guidelines — guidelines appended to the system prompt.
+# Example:
+# [tools.overrides.read]
+# description = "Read the contents of a file or directory. Text files only."
+# prompt_guidelines = ["Use read to view text files (NOT cat/head/tail)",
+#                      "Never read image files; this model cannot process images."]
+[tools.overrides]
 
 [ui]
 theme = "gruvbox-dark"
@@ -80,12 +172,157 @@ hidden_models = []
 # "auto" allows tool calls without approval prompts.
 mode = "prompt" # "prompt" or "auto"
 
+[vision]
+# Vision delegate: route image reads through a vision-capable model, the
+# same pattern as the compaction delegate. When enabled (model non-empty),
+# the read tool sends images to this delegate and returns its text
+# description — raw base64 never reaches the main model.
+#
+# Why this matters: reading an image with a non-vision main model (e.g.
+# GLM-5, DeepSeek-V4) puts base64 data into the tool result, which the API
+# rejects — the whole request fails and the session is broken until the
+# offending turns are removed from current.jsonl by hand. With a delegate
+# configured, vision-less models get image descriptions as plain text
+# instead. Without one, image reads on a known vision-less model are
+# refused with an explanatory message rather than breaking the session.
+#
+# Example (vision-less main model + vision-capable delegate):
+#   model = "grok-4.5"
+#   provider = "xai"
+#   base_url = ""  # leave empty to use the model's default
+#   api_key = ""   # leave empty to fall back to the main key / env vars
+model = ""
+provider = ""
+base_url = ""
+api_key = ""
+# Thinking level for the delegate. Defaults to "none" — most vision models
+# don't accept reasoning_effort and would 400 if we sent it.
+thinking_level = ""
+# Prompt sent to the delegate model when describing an image. Empty =
+# built-in default (factual description, exact text transcription, no
+# speculation). Override to steer what your delegate reports.
+description_prompt = ""
+# --- Image reduction (applies with or without a delegate) ------------------
+# Every image (read tool or pasted) is downscaled/re-encoded to stay within
+# these caps BEFORE it enters the context. This matters because the base64
+# payload replays in every API request until compaction and providers cap
+# the whole request body (OpenRouter rejects >30 MB): a few multi-MB
+# screenshots in one window break every subsequent turn — even for models
+# with built-in vision (no delegate, e.g. GLM-5.3-Flash) whose only remedy
+# was a de-facto vision lockdown. Lower these to fit more images per window
+# (e.g. 1024 / 1048576); raise them for sharper detail on vision-capable
+# models with few images in flight. 0 disables a cap (not recommended).
+# max_dimension: cap on each image side, in pixels.
+max_dimension = 2000
+# max_bytes: cap on the encoded image payload, in bytes.
+max_bytes = 4194304
+# --- Vision compaction (in-window base64 redaction) -----------------------
+# Providers cap how many images a single request may carry (GLM-5.3-Flash on
+# the 1M endpoint: ~25), and every image in the window replays in every
+# request until text compaction. A days-long agent therefore crosses the
+# image cap long before the context window fills — and every turn 400s
+# until now. Automatic vision compaction: when more than `max_images`
+# images are visible in the active window, the OLDEST images are redacted
+# from what the model sees (replaced by a loud [IMAGE REDACTED] placeholder
+# naming the file and how to get it back) until only `keep_last` remain.
+# The session file and the chat history keep the base64 — only the LLM
+# context view shrinks, no summary is generated, nothing is rotated.
+# 0 (default) disables the automatic path; `/compactvision` and
+# `eva ipc compactvision` work regardless of this setting.
+# Example for a GLM-5.3-Flash agent running 7-10 days:
+#   max_images = 20
+#   keep_last = 1
+max_images = 0
+# How many of the most recent images survive a vision compaction.
+keep_last = 1
+# Prose override for the redaction placeholder (empty = built-in default).
+# {label} = display name / mime type, {source} = how to get the image back.
+redaction_notice = ""
+
+[tool_compaction]
+# --- Tool call compaction (in-window tool output redaction) ---------------
+# Tool outputs are the text equivalent of base64 images: huge, replayed in
+# every request until text compaction, and mostly needed once. A 3K-line
+# read or a chatty bash run costs its tokens again on EVERY turn while it
+# sits in the window — a days-long agent's context fills with stale tool
+# output long before the conversation itself warrants a summary.
+# Automatic tool compaction: when more than `max_chars` chars of tool-result
+# text are visible in the active window, the OLDEST tool results are
+# redacted from what the model sees (replaced by a loud [TOOL OUTPUT
+# REDACTED] pointer naming the tool, the size removed, and how to get the
+# content back) until only `keep_last` remain live. Results below
+# `min_chars` are never redacted — placeholders for trivial outputs cost
+# more than the output. The session file, shards and chat history keep the
+# verbatim output — only the LLM context view shrinks, no summary is
+# generated, nothing is rotated.
+# 0 (default) disables the automatic path; `/compacttools` and
+# `eva ipc compacttools` work regardless of this setting.
+# Example for a long-running GLM-5.3-Flash agent:
+#   max_chars = 150000
+#   keep_last = 10
+max_chars = 0
+# How many of the most recent tool results survive a tool compaction.
+keep_last = 10
+# Tool results below this many chars are never redacted (0 = redact every
+# result). Trivial outputs (edit confirmations, short echoes) stay live.
+min_chars = 2000
+# Prose override for the redaction pointer (empty = built-in default).
+# {tool} = tool name, {chars} = rough size removed.
+redaction_notice = ""
+
 [notifications]
 # Play audio when kon finishes a task, hits an error, or waits for tool approval.
 # Disabled by default.
 enabled = false
 # Audio playback volume from 0.0 (muted) to 1.0 (full volume).
 volume = 0.5
+
+# ---------------------------------------------------------------------
+# MCP servers ([mcp.<name>] — any number, or none) + CodeMode pools
+# ---------------------------------------------------------------------
+# MCP support is ELECTIVE and two-faced — same servers, two cost models:
+#
+# 1. Direct tools: elect "mcp.<server>" (every tool the server lists) or
+#    "mcp.<server>.<tool>" (one tool) in [tools].extra. Each tool is exposed
+#    one-for-one with its JSON schema in the system prompt — you pay that
+#    schema in EVERY request until compaction. Freedom, at context cost.
+#
+# 2. CodeMode (the Pi-recommended shape): group servers into
+#    [mcp_pools.<pool>] and elect the single "codemode" tool. The model
+#    writes Python with an `await mcp.call("<server>.<tool>", args)` bridge;
+#    the schemas never enter the window. Discover arguments from inside a
+#    snippet with `await mcp.describe("<server>.<tool>")`.
+#
+# Declaring an [mcp.*] server exposes NOTHING by itself.
+#
+# stdio server (local process, newline-delimited JSON-RPC on stdio):
+# [mcp.filesystem]
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+# env = { }
+# enabled = true
+#
+# streamable-HTTP server (remote):
+# [mcp.context7]
+# url = "https://mcp.context7.com/mcp"
+# headers = { }
+# timeout_seconds = 60
+#
+# Pools (groups of servers reachable through the one codemode tool):
+# [mcp_pools.research]
+# description = "docs lookup + repo issues"
+# servers = ["context7", "gh"]           # whole servers...
+# [mcp_pools.files]
+# servers = ["filesystem"]
+#
+# [codemode]
+# pools = []                              # empty = every declared pool
+# timeout_seconds = 120.0
+# max_output_chars = 20000                # tool-result budget (replays until
+#                                         # compaction — keep it bounded)
+#
+# [tools]
+# extra = ["web_search", "web_fetch", "codemode", "mcp.filesystem"]
 
 # Example: DeepSeek provider
 # export DEEPSEEK_API_KEY="sk-your-api-key"

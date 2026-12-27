@@ -1,3 +1,4 @@
+import asyncio
 import os
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
@@ -10,7 +11,7 @@ import httpx
 
 from kon import config as kon_config
 
-from ..core.types import Message, StreamPart, ToolDefinition, Usage
+from ..core.types import Message, StreamPart, StreamStallError, ToolDefinition, Usage
 
 DEFAULT_THINKING_LEVELS: list[str] = [
     "none",
@@ -126,12 +127,23 @@ class LLMStream(AsyncIterator["StreamPart"]):
 
         # After iteration, access final stats
         print(f"Usage: {stream.usage}")
+
+    Stream watchdog: every ``__anext__`` is bounded by
+    ``llm.stream_stall_timeout_seconds`` (0 disables). An established stream
+    that goes silent mid-response keeps its TCP connection alive — SSE
+    keep-alive comments keep resetting the transport read timeout — so
+    neither the tool-call idle timeout nor the request timeout ever fires and
+    the turn hangs indefinitely. When no part arrives within the timeout, the
+    underlying read is cancelled and a ``StreamStallError`` part is delivered
+    (the stream ends right after), so every consumer fails fast instead of
+    blocking forever.
     """
 
     def __init__(self) -> None:
         self._iterator: AsyncIterator[StreamPart] | None = None
         self._usage: Usage | None = None
         self._id: str | None = None
+        self._stall_aborted = False
 
     def set_iterator(self, iterator: AsyncIterator[StreamPart]) -> None:
         self._iterator = iterator
@@ -140,9 +152,24 @@ class LLMStream(AsyncIterator["StreamPart"]):
         return self
 
     async def __anext__(self) -> StreamPart:
-        if self._iterator is None:
+        if self._iterator is None or self._stall_aborted:
             raise StopAsyncIteration
-        return await self._iterator.__anext__()
+        timeout = kon_config.llm.stream_stall_timeout_seconds
+        try:
+            if timeout > 0:
+                return await asyncio.wait_for(self._iterator.__anext__(), timeout=timeout)
+            return await self._iterator.__anext__()
+        except TimeoutError:
+            # asyncio.TimeoutError is TimeoutError on Python >= 3.11; caller
+            # cancellation surfaces as CancelledError and passes through.
+            self._stall_aborted = True
+            return StreamStallError(
+                error=(
+                    f"Stream stalled: no data received for {timeout:g}s while the "
+                    "response was in flight"
+                ),
+                timeout_seconds=timeout,
+            )
 
     async def aclose(self) -> None:
         if self._iterator is None:

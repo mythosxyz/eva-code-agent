@@ -30,6 +30,7 @@ class CommandSupport:
 
     # Methods from App - declared for type checking
     if TYPE_CHECKING:
+        app: Any
         exit: Any
         notify: Any
         query_one: Any

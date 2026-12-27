@@ -37,7 +37,7 @@ from ..llm.base import AuthMode
 from ..permissions import ApprovalResponse
 from ..runtime import ConversationRuntime
 from ..session import Session
-from ..tools import DEFAULT_TOOLS, EXTRA_TOOLS, get_tools
+from ..tools import resolve_tools
 from .agent_runner import AgentRunnerMixin
 from .autocomplete import DEFAULT_COMMANDS, SlashCommand
 from .blocks import HandoffLinkBlock, LaunchWarning
@@ -178,15 +178,13 @@ class Kon(
         self._git_branch_refresh_inflight = False
         self._launch_warnings: list[LaunchWarning] = []
 
-        cli_extra = extra_tools or []
-        merged = list(dict.fromkeys(config.tools.extra + cli_extra))
-        extra = [n for n in merged if n in EXTRA_TOOLS]
-        for name in merged:
-            if name not in EXTRA_TOOLS:
-                self._launch_warnings.append(
-                    LaunchWarning(message=f"Unknown extra tool: {name!r}", severity="warning")
-                )
-        self._tools = get_tools(DEFAULT_TOOLS + extra)
+        self._tools, tool_warnings = resolve_tools(extra_tools=extra_tools)
+        for message in tool_warnings:
+            self._launch_warnings.append(LaunchWarning(message=message, severity="warning"))
+        # MCP electives + codemode are appended in _setup_dynamic_tools on
+        # mount: listing MCP servers needs an event loop (subprocess spawns,
+        # HTTP), which __init__ doesn't have. With nothing elected the worker
+        # is a no-op, so it always runs.
 
         self._runtime = ConversationRuntime(
             cwd=self._cwd,
@@ -313,6 +311,36 @@ class Kon(
         if selection:
             self.copy_to_clipboard(selection)
 
+    async def _setup_dynamic_tools(self) -> None:
+        """Append the dynamic (MCP + codemode) electives to the live tool set.
+
+        Runs post-mount because connecting to MCP servers needs the event
+        loop. Warnings land in the same launch-warning list the sync resolve
+        feeds, so a down server surfaces in the UI like any other.
+        """
+        from ..tools import resolve_dynamic_tools
+
+        try:
+            extra, warnings = await resolve_dynamic_tools()
+        except Exception as e:
+            self._add_launch_warning(f"mcp: {e}", severity="warning")
+            return
+        for message in warnings:
+            self._add_launch_warning(message, severity="warning")
+        if not extra:
+            return
+        self._runtime.tools = [*self._runtime.tools, *extra]
+        if self._runtime.agent is not None:
+            self._runtime.agent.tools = self._runtime.tools
+            self._runtime.agent.reload_context()
+
+    async def _on_exit_app(self) -> None:
+        # Close any MCP server processes before Textual tears down the loop.
+        from ..mcp import shutdown_mcp
+
+        await shutdown_mcp()
+        await super()._on_exit_app()
+
     def on_mount(self) -> None:
         self._fd_path = get_tool_path("fd")
 
@@ -382,6 +410,8 @@ class Kon(
             chat.add_info_message("Resumed session")
 
         self.set_interval(_GIT_BRANCH_REFRESH_INTERVAL_SECONDS, self._refresh_git_branch)
+
+        self.run_worker(self._setup_dynamic_tools(), exclusive=False)
 
         self._startup_complete = True
         self._show_pending_update_notice_if_idle()

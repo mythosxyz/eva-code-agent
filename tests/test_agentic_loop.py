@@ -671,6 +671,180 @@ async def test_run_single_turn_stall_does_not_fall_back_to_initial_arguments(
     assert isinstance(first_content, TextContent)
     assert "cut off when the stream stalled" in first_content.text
 
+    assert isinstance(first_content, TextContent)
+    assert "cut off when the stream stalled" in first_content.text
+
+
+# ============================================================================
+# Stream stall watchdog (llm.stream_stall_timeout_seconds)
+# ============================================================================
+
+
+@pytest.mark.asyncio
+async def test_run_single_turn_stream_stall_mid_text_discards_partial_and_retries(
+    sample_messages, tools
+):
+    """A stream that delivers 2 tokens then goes silent is aborted by the
+    watchdog: the partial response is discarded, the request is retried, and
+    the turn completes from the recovered attempt."""
+    set_config(Config({"llm": {"stream_stall_timeout_seconds": 0.01}}))
+    try:
+        provider = MockProvider(scenario="text_stall_then_recover")
+        events = []
+
+        async for event in run_single_turn(
+            provider, sample_messages, tools, turn=1, retry_delays=[0.01]
+        ):
+            events.append(event)
+    finally:
+        reset_config()
+
+    assert provider._attempt_count == 2
+
+    retry_events = [e for e in events if isinstance(e, RetryEvent)]
+    assert len(retry_events) == 1
+    assert "stalled" in retry_events[0].error.lower()
+
+    turn_end = next(e for e in events if isinstance(e, TurnEndEvent))
+    assert turn_end.stop_reason == StopReason.STOP
+    assert turn_end.assistant_message is not None
+    text = "".join(
+        part.text for part in turn_end.assistant_message.content if isinstance(part, TextContent)
+    )
+    # The partial "Token" from the stalled attempt is discarded; only the
+    # recovered response survives in the final message.
+    assert text == "Recovered full response."
+
+    # No TextEndEvent ever finalized the discarded partial text.
+    text_ends = [e for e in events if isinstance(e, TextEndEvent)]
+    assert [e.text for e in text_ends] == ["Recovered full response."]
+
+
+@pytest.mark.asyncio
+async def test_run_single_turn_stream_stall_exhausted_surfaces_error(sample_messages, tools):
+    set_config(Config({"llm": {"stream_stall_timeout_seconds": 0.01}}))
+    try:
+        provider = MockProvider(scenario="text_stall")
+        events = []
+
+        async for event in run_single_turn(
+            provider, sample_messages, tools, turn=1, retry_delays=[0.01]
+        ):
+            events.append(event)
+    finally:
+        reset_config()
+
+    # One retry, then the error is surfaced and the turn fails cleanly.
+    assert provider._attempt_count == 2
+    assert len([e for e in events if isinstance(e, RetryEvent)]) == 1
+
+    error_events = [e for e in events if isinstance(e, ErrorEvent)]
+    assert len(error_events) == 1
+    assert "stalled" in error_events[0].error.lower()
+
+    turn_end = next(e for e in events if isinstance(e, TurnEndEvent))
+    assert turn_end.stop_reason == StopReason.ERROR
+    assert turn_end.assistant_message is None
+
+
+@pytest.mark.asyncio
+async def test_run_single_turn_stream_stall_before_first_token_retries(sample_messages, tools):
+    """Time-to-first-token is bounded by the same watchdog: a stream that
+    never delivers anything aborts and retries instead of hanging forever."""
+
+    class SilentThenRecoverProvider(MockProvider):
+        def _get_iterator(self):
+            if self._attempt_count == 1:
+
+                async def silent_iter():
+                    await asyncio.sleep(3600)
+                    yield StreamDone(stop_reason=StopReason.STOP)  # pragma: no cover
+
+                return silent_iter()
+            self.scenario = "simple_text"
+            return super()._get_iterator()
+
+    set_config(Config({"llm": {"stream_stall_timeout_seconds": 0.01}}))
+    try:
+        provider = SilentThenRecoverProvider(scenario="simple_text")
+        events = []
+
+        async for event in run_single_turn(
+            provider, sample_messages, tools, turn=1, retry_delays=[0.01]
+        ):
+            events.append(event)
+    finally:
+        reset_config()
+
+    assert provider._attempt_count == 2
+    turn_end = next(e for e in events if isinstance(e, TurnEndEvent))
+    assert turn_end.stop_reason == StopReason.STOP
+    assert turn_end.assistant_message is not None
+    text = "".join(
+        part.text for part in turn_end.assistant_message.content if isinstance(part, TextContent)
+    )
+    assert text == "Hello, world!"
+
+
+@pytest.mark.asyncio
+async def test_run_single_turn_stream_stall_mid_tool_call_stays_lenient(sample_messages, tools):
+    """When the watchdog fires while tool-call arguments are streaming, the
+    existing lenient path applies (finalize, skip truncated calls) instead of
+    the discard-and-retry path."""
+    set_config(
+        Config(
+            {"llm": {"stream_stall_timeout_seconds": 0.01, "tool_call_idle_timeout_seconds": 60}}
+        )
+    )
+    try:
+        provider = MockProvider(scenario="tool_hang")
+        events = []
+
+        async for event in run_single_turn(
+            provider, sample_messages, tools, turn=1, retry_delays=[0.01]
+        ):
+            events.append(event)
+    finally:
+        reset_config()
+
+    warning_event = next(e for e in events if isinstance(e, WarningEvent))
+    assert "Tool-call stream stalled" in warning_event.warning
+
+    # No stall retry loop for the tool-call path.
+    assert not [e for e in events if isinstance(e, RetryEvent)]
+
+    turn_end = next(e for e in events if isinstance(e, TurnEndEvent))
+    assert turn_end.stop_reason == StopReason.TOOL_USE
+    assert len(turn_end.tool_results) == 1
+
+
+@pytest.mark.asyncio
+async def test_agent_stream_stall_error_preserves_turn_context(
+    tools, in_memory_session, max_turns_one
+):
+    """Agent-level: an unrecoverable stall ends the run with a surfaced error
+    (caller sees it, queue unblocks) while the session keeps the user message
+    and gains no partial assistant response — the next run retries cleanly."""
+    set_config(Config({"llm": {"stream_stall_timeout_seconds": 0.01}}))
+    try:
+        provider = MockProvider(scenario="text_stall")
+        agent = Agent(provider, tools, in_memory_session)
+        events = []
+
+        async for event in agent.run("Test"):
+            events.append(event)
+    finally:
+        reset_config()
+
+    assert any(isinstance(e, ErrorEvent) and "stalled" in e.error.lower() for e in events)
+    agent_end = events[-1]
+    assert isinstance(agent_end, AgentEndEvent)
+    assert agent_end.stop_reason == StopReason.ERROR
+
+    # Turn context preserved: user message intact, no partial assistant junk.
+    assert len(in_memory_session.messages) == 1
+    assert isinstance(in_memory_session.messages[0], UserMessage)
+
 
 @pytest.mark.asyncio
 async def test_run_single_turn_pre_cancelled(sample_messages, tools):

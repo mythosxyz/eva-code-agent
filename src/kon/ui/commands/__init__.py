@@ -81,6 +81,12 @@ class CommandsMixin(SettingsCommands, ModelCommands, SessionCommands, AuthComman
         if cmd == "compact":
             self._handle_compact_command()
             return True
+        if cmd == "compactvision":
+            self._handle_compactvision_command(args)
+            return True
+        if cmd == "compacttools":
+            self._handle_compacttools_command(args)
+            return True
 
         return False
 

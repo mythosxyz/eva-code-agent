@@ -1,9 +1,11 @@
-> [!WARNING]
-> I strongly advise you pick https://pi.dev/ instead of kon if you are looking for a minimal coding agent. While kon works and is quite feature packed, it's not up to date with what we have come to expect from modern coding agents.
->
-> Pi especially uses tricks to keep the cache warm to help save on token costs (there are many other quality of life improvements there which I just won't be able to add to kon).
->
-> Kon still makes for a great study into how to make a good coding agent. Please consider forking and maintaining it if you still decide to use it.
+> [!NOTE]
+> **kon lives here now.** Upstream ([0xku/kon](https://github.com/0xku/kon))
+> retired in October 2026 and asked the community to fork and maintain it if
+> we still decide to use it — this repository is that fork, carried forward
+> as a **drop-in replacement**: same `kon` command, same `kon-coding-agent`
+> package, same config layout and session files. Versioning continues past
+> upstream's last cut (0.4.3). See [FORK.md](FORK.md) for the charter and
+> provenance.
 
 <pre align="center">
 ░█░█░█▀█░█▀█
@@ -36,6 +38,8 @@ Kon is a minimal coding agent focused on a tiny core prompt, a small built-in to
   - [Configuration](#configuration)
   - [Core tools](#core-tools)
   - [Extra tools](#extra-tools)
+  - [Tool configuration](#tool-configuration)
+  - [Vision delegate](#vision-delegate)
 - [Interactive TUI](#interactive-tui)
   - [Editor and navigation](#editor-and-navigation)
   - [Slash commands](#slash-commands)
@@ -46,6 +50,8 @@ Kon is a minimal coding agent focused on a tiny core prompt, a small built-in to
   - [Handoff](#handoff)
   - [Export and copy](#export-and-copy)
   - [Compaction](#compaction)
+    - [Overriding the compaction prompts](#overriding-the-compaction-prompts)
+  - [Loop detection](#loop-detection)
 - [Context Loading](#context-loading)
   - [AGENTS.md](#agentsmd)
   - [Skills](#skills)
@@ -162,8 +168,8 @@ In this mode tools run **auto-approved** (no confirmation prompts). The final as
 ### Install from source
 
 ```bash
-git clone https://github.com/kuutsav/kon
-cd kon
+git clone https://github.com/mythosxyz/eva-code-agent
+cd eva-code-agent
 uv tool install .
 ```
 
@@ -175,8 +181,8 @@ uv tool install .
 Run the test suite through `uv` so the dev dependencies are active — `pytest-asyncio` comes from the dev group, and a bare `pytest` without it fails every async test:
 
 ```bash
-git clone https://github.com/kuutsav/kon
-cd kon
+git clone https://github.com/mythosxyz/eva-code-agent
+cd eva-code-agent
 uv sync --dev
 uv run python -m pytest
 ```
@@ -227,6 +233,7 @@ default_base_url = ""             # override the provider endpoint (e.g. a local
 default_thinking_level = "low"    # "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
 tool_call_idle_timeout_seconds = 180
 request_timeout_seconds = 600
+stream_stall_timeout_seconds = 120   # abort a stream silent for this long (mid-response stalls); 0 disables
 
 [llm.auth]
 # Policy for OpenAI-/Anthropic-compatible endpoints.
@@ -245,14 +252,37 @@ content = """You are an expert coding assistant called Kon.
 [compaction]
 on_overflow = "continue"          # "continue" keeps going after compaction; "pause" stops
 buffer_tokens = 20000             # compact this many tokens before the context window fills
+manual_summary_prompt = ""        # override the /compact summarisation prompt (sent to the delegate)
+auto_summary_prompt = ""          # override the overflow summarisation prompt (sent to the delegate)
+continue_prompt = ""              # override the post-compaction message sent to the agent
 
 [agent]
 max_turns = 500
 default_context_window = 200000
 turn_cooldown_seconds = 0         # pause this long after each LLM turn before the next one; 0 disables
+loop_nudge_repetitions = 3       # consecutive identical tool calls before nudging the agent to change approach
+loop_stop_repetitions = 6        # ...before stopping the run ("loop"); 0 disables either stage
+loop_nudge_prompt = ""           # override the nudge message ({tool} and {count} placeholders)
 
 [tools]
 extra = ["web_search", "web_fetch"] # extra built-in tools beyond the core 6
+disabled = []                      # disable ANY tool by name, not just extras
+
+[tools.overrides]
+# Redefine what the model is told about a tool (empty = built-in defaults):
+# [tools.overrides.read]
+# description = "Read text files only."
+# prompt_guidelines = ["Never read image files."]
+
+[vision]
+# Vision delegate: describe images via a vision-capable model so raw base64
+# never reaches a vision-less main model. Empty model = disabled.
+model = ""                         # e.g. "grok-4.5"
+provider = ""                      # e.g. "xai"
+base_url = ""
+api_key = ""
+thinking_level = ""                # defaults to "none"
+description_prompt = ""            # override the image description prompt
 
 [ui]
 theme = "gruvbox-dark"
@@ -308,6 +338,78 @@ To disable web tools, remove them from `~/.config/kon/config.toml`:
 [tools]
 extra = []
 ```
+
+### Tool configuration
+
+Beyond enabling extras, the `[tools]` section is a safety surface for the
+whole toolset:
+
+**Disable any tool.** `disabled` works on every tool — not just the extras.
+Disabled tools are not advertised to the model, and if the model tries to call
+one anyway it gets an error result instead of an execution:
+
+```toml
+[tools]
+extra = ["web_search", "web_fetch"]
+disabled = ["bash"]   # no shell in this session, period
+```
+
+**Redefine tool prose.** Per-tool `description` (the tool definition sent to
+the model) and `prompt_guidelines` (appended to the system prompt) can be
+redefined in `config.toml`, the same way the compaction prompts can. Both are
+optional and empty means the built-in default:
+
+```toml
+[tools.overrides.read]
+description = "Read the contents of a file or directory. Text files only."
+prompt_guidelines = [
+  "Use read to view text files (NOT cat/head/tail)",
+  "Never read image files; this model cannot process images.",
+]
+```
+
+This exists for the same reason the compaction prompt overrides do:
+operators need to control exactly what the model is asked to do. Stripping
+"Supports reading images" from the read tool description is the difference
+between a vision-less model behaving and a vision-less model reading a PNG.
+
+### Vision delegate
+
+Some models have no vision support (GLM-5, DeepSeek-V4). If such a model
+reads an image, the base64 data in the tool result is rejected at the API
+level — the whole request fails and the session is broken until the offending
+turns are removed from the session file by hand.
+
+The vision delegate (the second delegate, after the
+[compaction delegate](#compaction)) fixes this: when configured, the read tool
+diverts images to a vision-capable model and returns its text description.
+Raw base64 never reaches the main model:
+
+```toml
+[vision]
+model = "grok-4.5"     # any vision-capable model; empty = delegate off
+provider = "xai"
+base_url = ""          # empty = the model's default endpoint
+api_key = ""           # empty = fall back to the main key / env vars
+thinking_level = ""    # defaults to "none" (most vision models reject reasoning_effort)
+description_prompt = "" # override the description prompt (empty = built-in default)
+```
+
+Behavior:
+
+- **Delegate configured**: image reads return `Image described by vision
+  delegate <model> ...` followed by the description. If the delegate itself
+  fails, the read errors out — it never falls back to base64, since that is
+  exactly what breaks vision-less sessions.
+- **No delegate, main model known to lack vision** (per the model catalog):
+  image reads are refused with a message explaining how to proceed instead of
+  silently poisoning the next API request.
+- **No delegate, main model has vision (or is unknown)**: images pass through
+  as before.
+
+The prompt sent to the delegate is redefinable via `[vision].description_prompt`,
+mirroring the compaction prompt overrides. The built-in default asks for a
+factual description with exact text transcription and no speculation.
 
 ---
 
@@ -465,6 +567,64 @@ buffer_tokens = 20000
 
 The full session history still remains on disk in the JSONL file.
 
+### Loop detection
+
+A stuck agent repeats the same tool call verbatim, turn after turn — a
+failing edit it keeps retrying unchanged, a command that keeps erroring, a
+re-read of a file that never changes. `max_turns` catches these eventually,
+but only after burning tokens and tool side effects for up to hundreds of
+turns. Loop detection fingerprints every tool call (name + arguments) and
+escalates in two stages when the same call repeats consecutively:
+
+1. **Nudge** — after `loop_nudge_repetitions` identical calls (default 3) a
+   synthetic user message tells the agent it is repeating itself and to
+   change approach. Any different tool call resets the streak, so a healthy
+   agent that merely polls can adjust (vary the call, explain what it waits
+   for) and carry on. Fires once per streak.
+2. **Stop** — after `loop_stop_repetitions` identical calls (default 6) the
+   run ends with stop reason `loop` (headless exit code 4). By then the model
+   has repeated the *identical* call several more times after being explicitly
+   warned — genuinely stuck.
+
+Both stages emit a `loop_detected` event that the TUI renders and headless
+runs surface as an error-style notification, and the streak is reset at
+compaction boundaries (the context that produced it is gone). Tool results
+are deliberately not inspected: a polling agent legitimately waits on
+identical calls whose results only change at the end, and the nudge-first
+design already gives healthy agents a way out. Either stage can be disabled
+with `0`.
+
+#### Overriding the compaction prompts
+
+Three prompts drive what happens around a compaction, and all of them are
+prose you can redefine in `config.toml` (empty string = built-in default):
+
+```toml
+[compaction]
+# Sent to the compaction delegate model when you run /compact
+manual_summary_prompt = """
+
+# Sent to the compaction delegate model on automatic (overflow) compaction
+auto_summary_prompt = """
+
+# Injected into the agent's context after an automatic compaction
+# when on_overflow = "continue"
+continue_prompt = """
+```
+
+The `*_summary_prompt` values replace the message appended to the
+conversation handed to the summarisation model (the built-in default asks
+for a structured handoff: Goal / Instructions / Discoveries / Accomplished /
+Relevant files). `continue_prompt` replaces the synthetic user message the
+agent receives right after compaction.
+
+> [!IMPORTANT]
+> Keep `continue_prompt` explicit and scoped. Vague wording like "continue
+> all tasks" has caused agents — especially right after losing context, or
+> when the summary was produced by a very small delegate model — to invent
+> work and act on instructions the user never gave. Say exactly what the
+> agent should do next and what it must *not* do unprompted.
+
 ---
 
 ## Context Loading
@@ -619,6 +779,9 @@ If `fd` or `rg` are missing, Kon can download them automatically.
 
 ## Acknowledgements
 
+- kon was created by [0xku](https://github.com/0xku) and shaped by its
+  community contributors — this fork exists because their retirement notice
+  asked for exactly this, and honours that work by carrying it forward.
 - Kon takes significant inspiration from [pi coding-agent](https://github.com/badlogic/pi-mono/tree/main/packages/coding-agent), especially around philosophy and UI direction.
 - Kon also borrows ideas from Amp, Claude Code, and other terminal coding agents.
 

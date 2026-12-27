@@ -5,8 +5,14 @@ on: [push, pull_request]
 permissions:
   contents: read
 
+# GitHub-hosted lane (github.com only): pulls github.com-hosted actions
+# (checkout/setup-uv). Gated on github.com by server_url so a mirror of
+# this repository on a self-hosted act_runner forge never runs it there —
+# those forges run the self-contained CI lane instead
+# (.github/workflows/ci.yml, no external actions needed).
 jobs:
   lint:
+    if: github.server_url == 'https://github.com'
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v6
@@ -24,6 +30,7 @@ jobs:
       run: uv run python -m pyright .
 
   test:
+    if: github.server_url == 'https://github.com'
     runs-on: ubuntu-latest
     strategy:
       matrix:

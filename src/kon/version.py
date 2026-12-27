@@ -16,7 +16,37 @@ def _get_package_name() -> str:
 
 PACKAGE_NAME = _get_package_name()
 
-try:
-    VERSION = version(PACKAGE_NAME)
-except PackageNotFoundError:
-    VERSION = "0.4.3"
+# Candidate installed-dist names, in order. The source-tree case resolves
+# PACKAGE_NAME from pyproject.toml; installed wheels may carry another dist
+# name than the one the source tree declares, and a miss used to fall
+# through to a hardcoded string that went stale every release —
+# installations reported "0.4.6" while running 0.4.7 (the exact staleness
+# the update check exists to catch).
+# importlib.metadata distribution search as the net.
+_CANDIDATE_NAMES = (PACKAGE_NAME, "kon-coding-agent", "eva-coding-agent")
+
+
+def _resolve_version() -> str:
+    seen: set[str] = set()
+    for name in _CANDIDATE_NAMES:
+        if name in seen:
+            continue
+        seen.add(name)
+        try:
+            return version(name)
+        except PackageNotFoundError:
+            continue
+    # Last resort: any installed dist that ships this package.
+    try:
+        from importlib.metadata import packages_distributions
+
+        for dists in packages_distributions().values():
+            for dist in dists:
+                if dist.lower().startswith(("eva-coding", "kon-coding")):
+                    return version(dist)
+    except Exception:
+        pass
+    return "0.0.0+unknown"
+
+
+VERSION = _resolve_version()

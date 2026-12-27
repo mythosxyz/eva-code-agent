@@ -1,18 +1,27 @@
 import os
 import sys
 from collections.abc import AsyncIterator
+from contextlib import ExitStack
 from typing import TextIO
 
 from kon import config, get_config
 
 from .core.types import StopReason, TextContent
-from .events import AgentEndEvent, ErrorEvent, Event, ToolApprovalEvent, TurnEndEvent
+from .events import (
+    AgentEndEvent,
+    ErrorEvent,
+    Event,
+    LoopDetectedEvent,
+    ToolApprovalEvent,
+    TurnEndEvent,
+)
 from .llm.base import AuthMode
 from .permissions import ApprovalResponse
 from .runtime import ConversationRuntime
-from .tools import DEFAULT_TOOLS, EXTRA_TOOLS, get_tools
+from .session_lock import SessionBusyError, headless_session_lock
+from .tools import resolve_tools_async
 
-_EXIT_CODES = {StopReason.STOP: 0, StopReason.ERROR: 1, StopReason.LENGTH: 3}
+_EXIT_CODES = {StopReason.STOP: 0, StopReason.ERROR: 1, StopReason.LENGTH: 3, StopReason.LOOP: 4}
 
 
 def _exit_code(stop: StopReason) -> int:
@@ -42,6 +51,12 @@ async def render_run(
                 stop = stop_reason
             case ErrorEvent(error=error):
                 print(f"error: {error}", file=err)
+            case LoopDetectedEvent(stopped=True, tool_name=name, repetitions=reps):
+                print(
+                    f"error: loop detected — '{name}' called {reps}x in a row with identical "
+                    "arguments; agent stopped",
+                    file=err,
+                )
             case ToolApprovalEvent(tool_name=tool_name, future=future) if future is not None:
                 future.set_result(ApprovalResponse.DENY)
                 print(
@@ -65,7 +80,21 @@ async def run_headless(
     openai_compat_auth_mode: AuthMode | None,
     anthropic_compat_auth_mode: AuthMode | None,
     extra_tools: list[str] | None,
+    resume_session: str | None = None,
+    continue_recent: bool = False,
 ) -> int:
+    """Run one prompt non-interactively and exit.
+
+    With ``resume_session`` / ``continue_recent`` the turn is appended to an
+    existing session instead of starting an ephemeral one — the substrate for
+    scripted multi-call sessions accumulating linear time. Isolation
+    guarantees in this mode:
+
+    - a cross-process lock makes a second concurrent headless resume of the
+      same session fail cleanly instead of interleaving JSONL appends;
+    - every headless run stays non-interactive and exits after one turn.
+    """
+    resuming = resume_session is not None or continue_recent
     prompt = resolve_prompt(prompt_arg, stdin=sys.stdin)
     if not prompt:
         print("error: empty prompt", file=sys.stderr)
@@ -92,12 +121,9 @@ async def run_headless(
         openai_auth = openai_compat_auth_mode or config.llm.auth.openai_compat
         anthropic_auth = anthropic_compat_auth_mode or config.llm.auth.anthropic_compat
 
-        merged = list(dict.fromkeys(config.tools.extra + (extra_tools or [])))
-        for name in merged:
-            if name not in EXTRA_TOOLS:
-                print(f"warning: unknown extra tool: {name!r}", file=sys.stderr)
-        extras = [n for n in merged if n in EXTRA_TOOLS]
-        tools = get_tools(DEFAULT_TOOLS + extras)
+        tools, tool_warnings = await resolve_tools_async(extra_tools=extra_tools)
+        for message in tool_warnings:
+            print(f"warning: {message}", file=sys.stderr)
 
         runtime = ConversationRuntime(
             cwd=os.getcwd(),
@@ -112,20 +138,61 @@ async def run_headless(
         )
 
         try:
-            init = runtime.initialize()
+            init = runtime.initialize(
+                resume_session=resume_session, continue_recent=continue_recent
+            )
             if init.provider_error:
                 print(f"error: {init.provider_error}", file=sys.stderr)
                 return 2
-
-            agent = runtime.prepare_for_run()
-        except Exception as e:
+        except (FileNotFoundError, ValueError) as e:
             print(f"error: {e}", file=sys.stderr)
             return 2
 
-        if agent is None:
+        session = runtime.session
+        if session is None:
             print("error: agent initialization failed", file=sys.stderr)
             return 2
 
-        return _exit_code(await render_run(agent.run(prompt)))
+        created_new_session = not resuming
+        if created_new_session:
+            # The operator needs the id once, to pin the cron to this session.
+            print(f"session: {session.id}", file=sys.stderr)
+
+        with ExitStack() as stack:
+            if resuming and session.session_file is not None:
+                try:
+                    stack.enter_context(
+                        headless_session_lock(session.session_file.parent, session.id)
+                    )
+                except SessionBusyError as e:
+                    print(f"error: {e}", file=sys.stderr)
+                    return 2
+            try:
+                agent = runtime.prepare_for_run()
+            except Exception as e:
+                print(f"error: {e}", file=sys.stderr)
+                return 2
+            if agent is None:
+                print("error: agent initialization failed", file=sys.stderr)
+                return 2
+
+            code = _exit_code(await render_run(agent.run(prompt)))
+            # Sub-agent / isolated-self runs must HOLD their session from the
+            # very first dispatch, even when the run fails before the first
+            # assistant message (bad key, provider down, rate limit at 3am).
+            # Persistence normally waits for an assistant message to avoid
+            # littering the sessions dir with aborted interactive turns; a
+            # resumable headless run is the opposite case — the next dispatch
+            # resumes this session (-c / -r <id>), so anchor the file now,
+            # failed or not. Without this, a sub-agent workspace whose every
+            # dispatch errors never writes a session file and every cron fire
+            # re-initialises from scratch ("can initialise but not hold the
+            # headless session").
+            session.ensure_persisted()
+            return code
     finally:
         cfg.permissions.mode = previous_permission_mode
+        from .mcp import shutdown_mcp
+
+        # MCP servers spawned for this run: close them even on early returns.
+        await shutdown_mcp()

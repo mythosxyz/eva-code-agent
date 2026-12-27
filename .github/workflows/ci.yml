@@ -1,0 +1,48 @@
+# Self-contained CI lane for self-hosted act_runner forges (gitea-style
+# mirrors of this repository). No external actions: the runner auto-checkouts
+# the workspace, and uv comes straight from the astral installer — the whole
+# pipeline runs even where github.com-hosted actions are unreachable.
+# The github.com-hosted lanes in this directory (test.yml / publish.yml)
+# are gated to github.com by server_url, so a mirror forge never tries to
+# pull external actions.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  lint-test:
+    # Skip on github.com — the hosted lanes (test.yml) cover it there.
+    if: github.server_url != 'https://github.com'
+    runs-on: ubuntu-latest
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout (explicit clone — act_runner 0.2.x has no implicit checkout)
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git clone --depth 1 "${GITHUB_SERVER_URL%/}/${GITHUB_REPOSITORY}.git" "$GITHUB_WORKSPACE"
+          cd "$GITHUB_WORKSPACE" && git log --oneline -1
+
+      - name: Install uv
+        run: curl -LsSf https://astral.sh/uv/install.sh | sh
+
+      - name: Sync dependencies
+        run: $HOME/.local/bin/uv sync --group dev
+
+      - name: Ruff format
+        run: $HOME/.local/bin/uv run ruff format --check .
+
+      - name: Ruff check
+        run: $HOME/.local/bin/uv run ruff check .
+
+      - name: Pytest
+        run: $HOME/.local/bin/uv run python -m pytest -q
+
+      - name: Wheel build (release tag sanity)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: $HOME/.local/bin/uv build --wheel

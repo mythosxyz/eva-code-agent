@@ -43,6 +43,7 @@ from .core.types import (
     StopReason,
     StreamDone,
     StreamError,
+    StreamStallError,
     TextContent,
     TextPart,
     ThinkingContent,
@@ -176,9 +177,19 @@ def _finalize_tool_call_data(tool_call_data: dict, tools: list[BaseTool]) -> Pen
 
     tool_call = ToolCall(id=tool_call_data["id"], name=tool_call_data["name"], arguments=arguments)
 
-    tool = get_tool(tool_call.name)
+    # Resolve from the ACTIVE tool list, not the global registry: tools
+    # disabled via [tools].disabled must refuse execution even if the model
+    # hallucinates a call to them (they are not advertised in the definitions).
+    tool_name = tool_call_data["name"]
+    tool = next((t for t in tools if t.name == tool_name), None)
+    disabled = tool is None and get_tool(tool_name) is not None
     display = ""
     approval_preview = ""
+    if disabled and preflight_error is None:
+        preflight_error = (
+            f"Tool '{tool_name}' is disabled by config ([tools].disabled); "
+            "it cannot be used in this session."
+        )
     if tool and preflight_error is None:
         try:
             params = tool.params(**arguments)
@@ -281,7 +292,7 @@ class _TurnRunner:
         system_prompt: str | None,
         turn: int,
         cancel_event: asyncio.Event | None,
-        retry_delays: list[int] | None,
+        retry_delays: list[float] | None,
     ):
         self._provider = provider
         self._messages = messages
@@ -296,6 +307,10 @@ class _TurnRunner:
         self._content: list[TextContent | ThinkingContent | ToolCall] = []
         self._tool_results: list[ToolResultMessage] = []
         self._tool_call_count = 0
+
+        # Mid-stream stall state (LLMStream watchdog abort, see run())
+        self._stream_stalled = False
+        self._stall_timeout_seconds = 0.0
 
         self._think_buffer: list[str] = []
         self._think_signature: str | None = None
@@ -318,13 +333,46 @@ class _TurnRunner:
                 yield event
             return
 
-        async for event in self._open_stream():
-            yield event
-        if self._stream is None:
-            return
+        # Mid-stream stalls (LLMStream watchdog) discard the partial response
+        # and retry the same request with the normal backoff: turn context is
+        # preserved (nothing is persisted mid-turn), so the retried attempt
+        # starts from the identical message list. Bounded by retry_delays.
+        stall_delays = list(self._retry_delays)
+        while True:
+            async for event in self._open_stream():
+                yield event
+            if self._stream is None:
+                return
 
-        async for event in self._consume_stream():
-            yield event
+            self._stream_stalled = False
+            async for event in self._consume_stream():
+                yield event
+
+            if not self._stream_stalled or self._interrupted or self._is_cancelled():
+                break
+
+            if stall_delays:
+                delay = stall_delays.pop(0)
+                yield RetryEvent(
+                    attempt=len(self._retry_delays) - len(stall_delays),
+                    total_attempts=len(self._retry_delays),
+                    delay=delay,
+                    error=self._stall_error(),
+                )
+                if await sleep_or_cancel(delay, self._cancel_event):
+                    for event in self._interrupted_turn_end():
+                        yield event
+                    return
+                continue
+
+            yield ErrorEvent(error=f"{self._stall_error()}. Retries exhausted; turn abandoned.")
+            yield TurnEndEvent(
+                turn=self._turn,
+                assistant_message=None,
+                tool_results=[],
+                stop_reason=StopReason.ERROR,
+            )
+            return
 
         async for event in self._run_pending_tools():
             yield event
@@ -414,25 +462,8 @@ class _TurnRunner:
                 outcome, chunk = await self._next_chunk(stream_iter, cancel_task, chunk_timeout)
 
                 if outcome is _ChunkOutcome.STALLED:
-                    await _close_stream(self._stream)
-                    # Calls still streaming arguments may be truncated; mark them
-                    # so finalization can skip execution instead of running with
-                    # partial arguments.
-                    for tool_call_data in self._active_tool_calls.values():
-                        tool_call_data["stalled"] = True
-                    timeout_secs = chunk_timeout or 0
-                    yield WarningEvent(
-                        warning=(
-                            f"Tool-call stream stalled for {timeout_secs:g}s; "
-                            "continuing with collected arguments."
-                        )
-                    )
-                    # Some local providers intermittently miss terminal stream events
-                    # after a tool call is fully emitted. If we're already in a tool
-                    # call path, finalize what we have and continue execution.
-                    for event in self._finalize_current_state(include_empty=False):
+                    async for event in self._abort_stalled_stream(chunk_timeout or 0):
                         yield event
-                    self._promote_tool_use_stop_reason()
                     break
 
                 if outcome is _ChunkOutcome.CANCELLED:
@@ -446,6 +477,13 @@ class _TurnRunner:
                     self._promote_tool_use_stop_reason()
                     break
 
+                if isinstance(chunk, StreamStallError):
+                    # The LLMStream watchdog aborted a silent stream
+                    # mid-response; the part carries the timeout that fired.
+                    async for event in self._abort_stalled_stream(chunk.timeout_seconds):
+                        yield event
+                    break
+
                 for event in self._handle_chunk(chunk):
                     yield event
         finally:
@@ -457,6 +495,62 @@ class _TurnRunner:
         if self._interrupted:
             for event in self._finalize_current_state(include_empty=False):
                 yield event
+
+    async def _abort_stalled_stream(self, stall_seconds: float) -> AsyncIterator[StreamEvent]:
+        """Abort a stalled stream: close it, then either continue leniently or
+        discard the partial response.
+
+        Two stall detectors land here: the tool-call idle race (STALLED
+        outcome) and the LLMStream watchdog (StreamStallError part). Inside a
+        tool call the lenient behavior applies — some local providers
+        intermittently miss terminal stream events after a fully emitted tool
+        call, so we finalize what we have and keep going (calls whose streamed
+        arguments were cut off are marked and skipped at execution time).
+        Anywhere else (thinking/text/before the first token) the stall means
+        the response is dead: the partial content is discarded and run()
+        retries the request or surfaces the error — nothing has been persisted
+        mid-turn, so the turn context is intact.
+        """
+        assert self._stream is not None
+        await _close_stream(self._stream)
+
+        if (
+            self._current_state == StreamState.TOOL_CALL
+            or self._active_tool_calls
+            or self._pending_tool_calls
+        ):
+            # Calls still streaming arguments may be truncated; mark them
+            # so finalization can skip execution instead of running with
+            # partial arguments.
+            for tool_call_data in self._active_tool_calls.values():
+                tool_call_data["stalled"] = True
+            yield WarningEvent(
+                warning=(
+                    f"Tool-call stream stalled for {stall_seconds:g}s; "
+                    "continuing with collected arguments."
+                )
+            )
+            for event in self._finalize_current_state(include_empty=False):
+                yield event
+            self._promote_tool_use_stop_reason()
+            return
+
+        self._stall_timeout_seconds = stall_seconds
+        self._stream_stalled = True
+        # Discard everything streamed so far — partial text/thinking from an
+        # aborted response is truncated garbage.
+        self._content = []
+        self._think_buffer = []
+        self._think_signature = None
+        self._text_buffer = []
+        self._tool_arg_counters = {}
+        self._current_state = None
+
+    def _stall_error(self) -> str:
+        return (
+            f"Stream stalled: no data from the model for {self._stall_timeout_seconds:g}s "
+            "(llm.stream_stall_timeout_seconds); partial response discarded"
+        )
 
     async def _next_chunk(
         self, stream_iter, cancel_task: asyncio.Task | None, chunk_timeout: float | None
@@ -745,7 +839,7 @@ async def run_single_turn(
     system_prompt: str | None = None,
     turn: int = 0,
     cancel_event: asyncio.Event | None = None,
-    retry_delays: list[int] | None = None,
+    retry_delays: list[float] | None = None,
 ) -> AsyncIterator[StreamEvent]:
     runner = _TurnRunner(
         provider=provider,

@@ -13,6 +13,7 @@ class StopReason(StrEnum):
     ERROR = "error"
     INTERRUPTED = "interrupted"
     STEER = "steer"
+    LOOP = "loop"
 
 
 class Usage(BaseModel):
@@ -77,6 +78,21 @@ class StreamDone(BaseModel):
 class StreamError(BaseModel):
     type: Literal["error"] = "error"
     error: str
+
+
+class StreamStallError(StreamError):
+    """StreamError subtype: the stream watchdog aborted a silent stream.
+
+    Emitted when no part arrives within ``llm.stream_stall_timeout_seconds``
+    on an established stream — the TCP connection is alive (and SSE
+    keep-alive comments keep resetting the transport read timeout) but the
+    upstream stopped sending. Neither the tool-call idle timeout nor the
+    request timeout covers that failure mode. Consumers that only check
+    ``isinstance(part, StreamError)`` keep working; the turn runner uses the
+    subtype to discard the partial response and retry the request.
+    """
+
+    timeout_seconds: float = 0.0
 
 
 StreamPart = TextPart | ThinkPart | ToolCallStart | ToolCallDelta | StreamDone | StreamError
