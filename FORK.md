@@ -74,7 +74,13 @@ adapt …`).
 
 - Public head: `github.com/mythosxyz/eva-code-agent` (this repository).
 - Distributions: PyPI **`kon-coding-agent`**, tagged `v<MAJOR.MINOR.PATCH>`
-  (kon's update check only understands strict numeric `X.Y.Z`).
+  (kon's update check only understands strict numeric `X.Y.Z`). The same
+  code is also published under the fork's own name **`eva-code-agent`**
+  (same `kon` command, same sessions — pick either dist);
+  `uv tool install eva-code-agent` works today.
+- Branches: `main` is the kernel of record; the experimental
+  [`durable` branch](https://github.com/mythosxyz/eva-code-agent/tree/durable)
+  carries the session-durability contract (see `docs/durable.md` there).
 - Project page: [mythos.xyz](https://mythos.xyz).
 
 ## License

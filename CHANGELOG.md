@@ -2,6 +2,27 @@
 
 All notable changes to this project will be documented in this file.
 
+## 0.5.6 - 2026-12-28
+
+Distribution and docs release:
+
+- **The `durable` branch is public.** The experimental durability branch —
+  atomic session rewrites, fsync'd appends, torn-tail recovery, charter at
+  `docs/durable.md` — is now published alongside `main` at
+  [github.com/mythosxyz/eva-code-agent/tree/durable](https://github.com/mythosxyz/eva-code-agent/tree/durable)
+  and linked from the README. It merges back into `main` once proven (the
+  destination is a single repo where durable is the default or one
+  `[durable]` flag away).
+- **MCP + CodeMode documented.** The elective two-faced MCP support that
+  shipped in 0.5.5 has its README section: direct `mcp.<server>[.<tool>]`
+  tools (schemas in the window) vs the single `codemode` tool over
+  `[mcp_pools.*]` (schemas never enter the window).
+- **The fork claims its own PyPI name.** The same code ships as
+  **`eva-code-agent`** on PyPI (the `kon-coding-agent` project is still
+  owned by upstream, pending transfer). Same `kon` command, same config
+  layout and session files: `uv tool install eva-code-agent` installs the
+  current release.
+
 ## 0.5.5 - 2026-12-27
 
 The steward release — kon carried forward. Upstream kon retired at 0.4.3;

@@ -52,6 +52,8 @@ Kon is a minimal coding agent focused on a tiny core prompt, a small built-in to
   - [Compaction](#compaction)
     - [Overriding the compaction prompts](#overriding-the-compaction-prompts)
   - [Loop detection](#loop-detection)
+- [MCP + CodeMode](#mcp--codemode)
+- [The durable branch](#the-durable-branch)
 - [Context Loading](#context-loading)
   - [AGENTS.md](#agentsmd)
   - [Skills](#skills)
@@ -624,6 +626,29 @@ agent receives right after compaction.
 > when the summary was produced by a very small delegate model — to invent
 > work and act on instructions the user never gave. Say exactly what the
 > agent should do next and what it must *not* do unprompted.
+
+---
+
+## MCP + CodeMode
+
+Kon speaks [MCP](https://modelcontextprotocol.io) **electively** — declaring a server exposes nothing by itself, and the same servers are reachable through two cost models that you choose per install:
+
+- **Direct tools.** Elect `mcp.<server>` (every tool the server lists) or `mcp.<server>.<tool>` (one tool) in `[tools].extra`. Each elected tool is advertised one-for-one with its JSON schema — you pay that schema in every request until compaction.
+- **CodeMode.** Group servers into `[mcp_pools.<pool>]` and elect the single `codemode` tool. The model writes Python with an injected `mcp` bridge — `await mcp.call("<server>.<tool>", args)`, with `await mcp.describe("<server>.<tool>")` to discover arguments from inside the snippet (top-level `await` works) — so tool schemas never enter the context window.
+
+Servers connect over **stdio** (a spawned subprocess speaking newline-delimited JSON-RPC) or **streamable HTTP** (JSON or SSE responses, session id carried). An unreachable server is a warning, never a startup failure. The commented `[mcp.*]`, `[mcp_pools.*]`, and `[codemode]` sections in the shipped default `config.toml` document the whole elective contract.
+
+---
+
+## The durable branch
+
+`main` is the drop-in kernel of record. Alongside it, the [`durable` branch](https://github.com/mythosxyz/eva-code-agent/tree/durable) carries an experimental **durability contract** for the session file — the property that a crash at any instant leaves a resumable session:
+
+- **Atomic session rewrites.** Full rewrites go through a temp sibling + `fsync` + atomic rename (and a directory fsync), so a crash or a watcher never sees a half-written session file.
+- **Fsync'd appends.** Every incremental entry is flushed and fsynced before it counts as persisted — an acknowledged turn survives power loss.
+- **Torn-tail recovery.** A partial final line (the classic mid-append crash) is truncated to the last complete JSON line on load and recorded on the session, so a crash costs a line, never the file.
+
+The contract ships behind a `[durable]` config section that defaults on **on that branch**; every helper degrades to the classic fast path when the section is absent, which is exactly what keeps the branch mergeable back into `main` in both directions. The charter and the roadmap to a single repo live in [`docs/durable.md`](https://github.com/mythosxyz/eva-code-agent/blob/durable/docs/durable.md) on the branch.
 
 ---
 
