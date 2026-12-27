@@ -277,6 +277,20 @@ enabled = false
 # Audio playback volume from 0.0 (muted) to 1.0 (full volume).
 volume = 0.5
 
+[durable]
+# The durable variant's disk contract (docs/durable.md): crash-safe session
+# writes. Atomic rewrites (temp + fsync + rename), fsync'd entry appends, and
+# torn-tail recovery on load — a crash at any instant leaves a resumable
+# session. On the mainline kernel this section is absent and the classic
+# (fast, unsynced) write path runs; flipping these defaults on main is the
+# merge-back decision.
+enabled = true
+# Fsync every appended session entry (survives power loss; one fsync per turn).
+fsync = true
+# On load, truncate a torn final line (crash mid-append) so the session
+# always parses; recovery details land on session.durable_recovery.
+recover_torn_tail = true
+
 # ---------------------------------------------------------------------
 # MCP servers ([mcp.<name>] — any number, or none) + CodeMode pools
 # ---------------------------------------------------------------------

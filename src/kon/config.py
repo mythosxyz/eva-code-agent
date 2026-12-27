@@ -310,6 +310,25 @@ class NotificationsConfig(BaseModel):
     volume: float = Field(default=0.5, ge=0.0, le=1.0)
 
 
+class DurableConfig(BaseModel):
+    """``[durable]`` — the durable variant's disk contract (docs/durable.md).
+
+    Atomic session rewrites (temp + fsync + rename), fsync'd entry appends,
+    and torn-tail recovery on load. On ``main`` this section does not exist
+    and everything degrades to off; on the ``durable`` branch it defaults
+    on — the merge-back decision is exactly flipping these defaults.
+    """
+
+    # Master switch. False keeps the classic (fast, unsynced) write path.
+    enabled: bool = True
+    # Fsync every appended session entry. Survives power loss; costs latency
+    # per turn (one fsync on a small append — negligible on SSD/laptop disks).
+    fsync: bool = True
+    # On load, truncate a torn final line (crash mid-append) so the session
+    # always parses; recovery details land on session.durable_recovery.
+    recover_torn_tail: bool = True
+
+
 class MCPServerConfig(BaseModel):
     """An ``[mcp.<name>]`` server — an elective Model Context Protocol source.
 
@@ -391,6 +410,7 @@ class ConfigSchema(BaseModel):
     tool_compaction: ToolCompactionConfig = ToolCompactionConfig()
     permissions: PermissionsConfig
     notifications: NotificationsConfig = NotificationsConfig()
+    durable: DurableConfig = DurableConfig()
     mcp: dict[str, MCPServerConfig] = {}
     mcp_pools: dict[str, CodeModePoolConfig] = {}
     codemode: CodeModeConfig = CodeModeConfig()
@@ -497,6 +517,10 @@ class Config:
     @property
     def notifications(self) -> NotificationsConfig:
         return self._parsed.notifications
+
+    @property
+    def durable(self) -> DurableConfig:
+        return self._parsed.durable
 
     @property
     def mcp(self) -> dict[str, MCPServerConfig]:

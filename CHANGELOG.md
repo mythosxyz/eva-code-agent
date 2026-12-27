@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased (the `durable` branch — docs/durable.md)
+
+The durable variant's first cut: a crash-safety contract for the session
+file, applied on this branch until merge-back (the destination is a single
+repo where durable is default or one `[durable]` flag away):
+
+- **Atomic session rewrites** (`durable.atomic_write_all`): temp sibling +
+  fsync + `os.replace` + directory fsync — a crash or a watcher never sees
+  a half-written session file.
+- **Fsync'd entry appends** (`[durable] fsync`, default on here): an
+  acknowledged turn survives power loss.
+- **Torn-tail recovery** (`[durable] recover_torn_tail`, default on here):
+  `Session.load` truncates a partial final line to the last complete JSON
+  line and records `session.durable_recovery`, so a crash costs a line,
+  never the file.
+- Merge-back safety: every durable helper reads through
+  `durable_settings()`, which degrades to all-off when the schema lacks
+  `[durable]` — the branch merges cleanly onto `main` in both directions.
+
 ## 0.5.7 - 2026-12-28
 
 ### Fixed

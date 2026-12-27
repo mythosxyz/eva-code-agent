@@ -36,6 +36,7 @@ from .core.types import (
     ToolResultMessage,
     UserMessage,
 )
+from .durable import TailRecovery
 
 CURRENT_VERSION = 1
 _SKILL_TRIGGER_HEADER_RE = re.compile(r"^\[([a-z0-9-]+)\]\s*$")
@@ -340,6 +341,9 @@ class Session:
         # Track disk persistence state
         self._flushed = False
         self._persisted_entries_count = 0
+        # Torn-tail recovery record from Session.load (None when nothing was
+        # recovered or durability is off). Surface: roadmap, docs/durable.md.
+        self.durable_recovery: TailRecovery | None = None
 
     @property
     def id(self) -> str:
@@ -419,21 +423,36 @@ class Session:
             self._flushed = True
             self._persisted_entries_count = len(self._entries)
         else:
-            with open(self._session_file, "a", encoding="utf-8") as f:
-                f.write(entry.model_dump_json() + "\n")
+            from .durable import append_line, durable_settings
+
+            append_line(
+                self._session_file, entry.model_dump_json() + "\n", fsync=durable_settings().fsync
+            )
             self._persisted_entries_count += 1
 
     def _write_all(self) -> None:
         if not self._session_file:
             return
 
-        self._session_file.parent.mkdir(parents=True, exist_ok=True)
+        from .durable import atomic_write_all, durable_settings
 
-        with open(self._session_file, "w", encoding="utf-8") as f:
-            if self._header:
-                f.write(self._header.model_dump_json() + "\n")
-            for entry in self._entries:
-                f.write(entry.model_dump_json() + "\n")
+        lines = []
+        if self._header:
+            lines.append(self._header.model_dump_json() + "\n")
+        for entry in self._entries:
+            lines.append(entry.model_dump_json() + "\n")
+
+        settings = durable_settings()
+        if settings.enabled:
+            # Durable path: temp sibling + fsync + rename — a crash or a
+            # watcher never sees a half-written session file.
+            atomic_write_all(self._session_file, lines)
+        else:
+            # Classic path: in-place truncate + rewrite.
+            self._session_file.parent.mkdir(parents=True, exist_ok=True)
+            with open(self._session_file, "w", encoding="utf-8") as f:
+                for line in lines:
+                    f.write(line)
 
     def ensure_persisted(self) -> None:
         if not self._persist or not self._session_file:
@@ -1006,6 +1025,15 @@ class Session:
         if not path.exists():
             raise FileNotFoundError(f"Session file not found: {path}")
 
+        from .durable import durable_settings, recover_torn_tail
+
+        settings = durable_settings()
+        recovery: TailRecovery | None = None
+        if settings.enabled and settings.recover_torn_tail:
+            recovery = recover_torn_tail(path)
+            if not recovery.recovered:
+                recovery = None  # clean file — nothing to report
+
         header: SessionHeader | None = None
         entries: list[SessionEntry] = []
 
@@ -1061,6 +1089,7 @@ class Session:
             session._leaf_id = entry.target_id if isinstance(entry, LeafEntry) else entry.id
         session._flushed = True  # Already on disk
         session._persisted_entries_count = len(entries)
+        session.durable_recovery = recovery
 
         return session
 
